@@ -88,6 +88,7 @@ export function measurePageLines(root: HTMLElement, origin: HTMLElement, blockSe
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
         acceptNode: n => n.nodeType === Node.TEXT_NODE
             ? (n.nodeValue && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP)
+            : (n as Element).hasAttribute('data-line-skip') ? NodeFilter.FILTER_REJECT
             : ((n as Element).tagName === 'IMG' ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP),
     });
     const range = document.createRange();

@@ -330,7 +330,7 @@ const ReaderSwitch: React.FC<{ on: boolean; night: boolean }> = ({ on, night }) 
 );
 
 // 阅读页共用胶囊分段：白 thumb 回弹、选中侧加粗（阅读设置「翻页」、辅助阅读「间距」）
-function ReaderSegPill<T extends string | number | boolean>({ options, value, onChange, night }: { options: [string, T][]; value: T; onChange: (v: T) => void; night: boolean }) {
+function ReaderSegPill<T extends string | number | boolean>({ options, value, onChange, night, fonts }: { options: [string, T][]; value: T; onChange: (v: T) => void; night: boolean; fonts?: (string | undefined)[] }) {
     const n = options.length;
     const idx = Math.max(0, options.findIndex(([, v]) => v === value));
     const ink = night ? '#ddd' : INK, ink2 = night ? '#888' : INK2;
@@ -343,10 +343,11 @@ function ReaderSegPill<T extends string | number | boolean>({ options, value, on
                 boxShadow: '0 1px 6px rgba(40,35,25,0.22)',
                 transition: 'left .42s cubic-bezier(0.34, 1.65, 0.5, 1)',
             }} />
-            {options.map(([label, v]) => (
+            {options.map(([label, v], i) => (
                 <button key={label} onClick={() => onChange(v)}
                     style={{
                         flex: 1, position: 'relative', zIndex: 1, background: 'none', border: 'none', cursor: 'pointer',
+                        fontFamily: fonts?.[i], whiteSpace: 'nowrap', padding: 0,
                         fontSize: 13, color: value === v ? ink : ink2,
                         fontWeight: value === v ? 700 : 400,
                         transition: 'color .25s, font-weight .25s',
@@ -375,10 +376,141 @@ const ReaderSheetHeader: React.FC<{ title: string; night: boolean; onClose: () =
         </button>
     </div>
 );
+type PaperMode = 'plain' | 'paper' | 'image';
+type ReaderFont = 'default' | 'kinghwa' | 'custom';
+type PaperTone = 'light' | 'mid' | 'deep';
+const PLAIN_BG = (night: boolean) => night ? '#1a1a1a' : '#fffcf3';
+const PAPER_TONES: Record<PaperTone, string> = { light: '#e6e4e0', mid: '#dcd9d4', deep: '#d4d3d1' };
+// 白天一块透明纸纹叠在底色上，三档深浅只换底色；夜里用黑纸砖
+const PAPER_GRAIN = () => `${import.meta.env.BASE_URL}reading-paper-grain.webp`;
+const PAPER_NIGHT = () => `${import.meta.env.BASE_URL}reading-paper-night.webp`;
+const readerPaperBg = (night: boolean, paper: PaperMode, image: string | null, tone: PaperTone = 'mid'): React.CSSProperties =>
+    paper === 'paper' ? { backgroundColor: night ? '#161616' : PAPER_TONES[tone], backgroundImage: `url(${night ? PAPER_NIGHT() : PAPER_GRAIN()})`, backgroundSize: '320px 320px', backgroundRepeat: 'repeat' }
+    : paper === 'image' && image ? { backgroundColor: PLAIN_BG(night), backgroundImage: `url(${image})`, backgroundSize: 'cover', backgroundPosition: 'center' }
+    : { background: PLAIN_BG(night) };
+// 京华老宋不随仓库分发：第一次选它时从字体作者的 GitHub 仓库下载原文件，存在浏览器里
+const KINGHWA_FAMILY = "'KingHwaOldSong', serif";
+const KINGHWA_URL = 'https://raw.githubusercontent.com/cntrump/imitation_typeface_fonts/main/京華老宋体v2.002.ttf';
+const KINGHWA_KEY = 'font-kinghwa';
+// named：名字已经从字体文件里读过、或者读者自己改过，之后不再自动换
+type CustomFont = { id: string; name: string; named?: boolean };
+const customFontFamily = (id: string) => `'CoreadFont-${id}', serif`;
+const loadCustomFontList = (): CustomFont[] => {
+    try { const v = JSON.parse(lsGet('coread-fonts-custom') || '[]'); if (Array.isArray(v)) return v.filter(f => f && typeof f.id === 'string' && typeof f.name === 'string'); } catch {}
+    return [];
+};
+// 字体文件 name 表里的显示名：先找简中、繁中，再退英文；woff/woff2 的表是压缩的，不读
+const FONT_NAME_LANGS = [0x804, 0x404, 0xc04, 0x1004, 0x1404, 0x409];
+const readFontDisplayName = async (blob: Blob): Promise<string | null> => {
+    try {
+        const view = async (from: number, len: number) => new DataView(await blob.slice(from, from + len).arrayBuffer());
+        let base = 0;
+        const tag = (await view(0, 4)).getUint32(0);
+        if (tag === 0x74746366) base = (await view(12, 4)).getUint32(0);
+        else if (tag !== 0x4f54544f && tag !== 0x00010000 && tag !== 0x74727565) return null;
+        const numTables = (await view(base + 4, 2)).getUint16(0);
+        const dir = await view(base + 12, numTables * 16);
+        let off = 0, len = 0;
+        for (let i = 0; i < numTables; i++) if (dir.getUint32(i * 16) === 0x6e616d65) { off = dir.getUint32(i * 16 + 8); len = dir.getUint32(i * 16 + 12); }
+        if (!off || len < 6 || len > 4 * 1048576) return null;
+        const t = await view(off, len);
+        const count = t.getUint16(2), strings = t.getUint16(4);
+        let best: { rank: number; at: number; size: number } | null = null;
+        for (let i = 0; i < count; i++) {
+            const r = 6 + i * 12;
+            if (r + 12 > len || t.getUint16(r) !== 3) continue;
+            const lang = FONT_NAME_LANGS.indexOf(t.getUint16(r + 4)), nameId = t.getUint16(r + 6);
+            if (lang < 0 || (nameId !== 4 && nameId !== 1)) continue;
+            const rank = lang * 2 + (nameId === 4 ? 0 : 1);
+            if (!best || rank < best.rank) best = { rank, at: strings + t.getUint16(r + 10), size: t.getUint16(r + 8) };
+        }
+        if (!best || best.at + best.size > len) return null;
+        const name = new TextDecoder('utf-16be').decode(new Uint8Array(t.buffer, best.at, best.size)).replace(/\s+/g, ' ').trim();
+        return name ? name.slice(0, 40) : null;
+    } catch { return null; }
+};
+const fontNameFrom = (raw: string) => {
+    let n = raw.split(/[?#]/)[0].split('/').pop() || raw;
+    try { n = decodeURIComponent(n); } catch {}
+    return n.replace(/\.(ttf|otf|woff2?|ttc)$/i, '').trim().slice(0, 40) || '导入的字体';
+};
+// 导入的字体和背景图存 Blob，另开一个库，不碰分页缓存那个库的版本号
+const assetDbOpen = (): Promise<IDBDatabase | null> => new Promise((resolve) => {
+    try {
+        const req = indexedDB.open('study-reader-assets', 1);
+        req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('blobs')) req.result.createObjectStore('blobs'); };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+    } catch { resolve(null); }
+});
+const assetGet = (key: string): Promise<Blob | null> =>
+    assetDbOpen().then(db => new Promise<Blob | null>((resolve) => {
+        if (!db) return resolve(null);
+        try {
+            const req = db.transaction('blobs', 'readonly').objectStore('blobs').get(key);
+            req.onsuccess = () => resolve(req.result instanceof Blob ? req.result : null);
+            req.onerror = () => resolve(null);
+        } catch { resolve(null); }
+    }));
+const assetDel = (key: string): Promise<void> =>
+    assetDbOpen().then(db => new Promise<void>((resolve) => {
+        if (!db) return resolve();
+        try {
+            const tx = db.transaction('blobs', 'readwrite');
+            tx.objectStore('blobs').delete(key);
+            tx.oncomplete = () => resolve(); tx.onerror = () => resolve(); tx.onabort = () => resolve();
+        } catch { resolve(); }
+    }));
+const assetSet = (key: string, value: Blob): Promise<boolean> =>
+    assetDbOpen().then(db => new Promise<boolean>((resolve) => {
+        if (!db) return resolve(false);
+        try {
+            const tx = db.transaction('blobs', 'readwrite');
+            tx.objectStore('blobs').put(value, key);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
+        } catch { resolve(false); }
+    }));
+const toRawFontUrl = (u: string) => {
+    const t = u.trim();
+    const m = t.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/(?:blob|raw)\/([^?#]+)/i);
+    return m ? `https://raw.githubusercontent.com/${m[1]}/${m[2]}/${m[3]}` : t;
+};
+const looksLikeFont = (b: Uint8Array) => {
+    const tag = String.fromCharCode(...b);
+    return tag === 'OTTO' || tag === 'wOFF' || tag === 'wOF2' || tag === 'true' || tag === 'ttcf' || (b[0] === 0 && b[1] === 1 && b[2] === 0 && b[3] === 0);
+};
+const fetchFontBlob = async (url: string, onProgress: (loaded: number, total: number) => void, signal: AbortSignal): Promise<Blob> => {
+    let res: Response;
+    try { res = await fetch(url, { signal }); } catch (e) {
+        if (signal.aborted || !(e instanceof TypeError)) throw e;
+        throw new Error('连不上，或者对方网站不让网页直接下载；可以先把字体存下来，再从文件里挑');
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const total = Number(res.headers.get('content-length')) || 0;
+    if (!res.body) return await res.blob();
+    const reader = res.body.getReader();
+    const parts: Uint8Array[] = [];
+    let loaded = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value); loaded += value.length;
+        onProgress(loaded, total);
+    }
+    return new Blob(parts as BlobPart[]);
+};
+const pickOneFile = (accept: string): Promise<File | null> => new Promise<File | null>((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = accept;
+    input.onchange = () => resolve(input.files?.[0] ?? null);
+    input.click();
+});
 // 阅读尺框：和纸同色的实心块垫在字下面；细边和外阴影另起一层压在变浅遮罩上面，外阴影只画在框外，不盖字
-const focusGlassStyle = (night: boolean): React.CSSProperties => ({
+const focusGlassStyle = (night: boolean, paper: PaperMode = 'plain', image: string | null = null, tone: PaperTone = 'mid'): React.CSSProperties => ({
     borderRadius: 10, boxSizing: 'border-box', pointerEvents: 'none',
-    background: night ? '#1a1a1a' : '#fffcf3',
+    ...(paper === 'image' && image ? { background: night ? 'rgba(26,26,26,0.82)' : 'rgba(255,252,243,0.82)' } : readerPaperBg(night, paper, image, tone)),
     boxShadow: night
         ? 'inset 0 1px 0 rgba(255,255,255,0.07), inset 0 -1px 0 rgba(0,0,0,0.25)'
         : 'inset 0 1px 0 rgba(255,255,255,0.9), inset 0 -1px 0 rgba(60,50,30,0.04)',
@@ -416,6 +548,9 @@ const StudyApp: React.FC = () => {
     const [paginateProgress, setPaginateProgress] = useState<number | null>(null);
     const [pageFragments, setPageFragments] = useState<PageFragment[]>([]);
     const [pageFragmentsRight, setPageFragmentsRight] = useState<PageFragment[]>([]);
+    // 纸质书背面透过来的那一页：单页时是下一页，双页时左页透上一页、右页透再下一页
+    const [ghostFragments, setGhostFragments] = useState<PageFragment[]>([]);
+    const [ghostFragmentsRight, setGhostFragmentsRight] = useState<PageFragment[]>([]);
     const [readingLoading, setReadingLoading] = useState(false);
     const contentRef = useRef<HTMLDivElement>(null);
     const measureRef = useRef<HTMLDivElement>(null);
@@ -511,6 +646,178 @@ const StudyApp: React.FC = () => {
     const [pageTurnMode, setPageTurnMode] = useState<'swipe' | 'tap'>(() => (localStorage.getItem('coread-page-turn-mode') as any) || 'tap');
     // 版式：自动（横屏够宽摊两页）｜单页｜双页
     const [pageLayout, setPageLayout] = useState<PageLayout>(() => { const v = lsGet('coread-page-layout'); return v === 'single' || v === 'double' ? v : 'auto'; });
+    // 纸张：素色｜纸质书（纸纹+背面透字）｜背景图；字体：默认｜京华老宋｜自己导入的
+    const [readerPaper, setReaderPaper] = useState<PaperMode>(() => { const v = lsGet('coread-paper'); return v === 'paper' || v === 'image' ? v : 'plain'; });
+    const [readerBgImage, setReaderBgImage] = useState<string | null>(null);
+    const [paperTone, setPaperTone] = useState<PaperTone>(() => { const v = lsGet('coread-paper-tone'); return v === 'light' || v === 'deep' ? v : 'mid'; });
+    const [readerFont, setReaderFont] = useState<ReaderFont>(() => { const v = lsGet('coread-font'); return v === 'kinghwa' || (v === 'custom' && loadCustomFontList().length) ? v as ReaderFont : 'default'; });
+    const [customFonts, setCustomFonts] = useState<CustomFont[]>(loadCustomFontList);
+    const [customFontVer, setCustomFontVer] = useState(() => lsGet('coread-font-custom-ver') || '');
+    const [loadedFontIds, setLoadedFontIds] = useState<string[]>([]);
+    const [kinghwaReady, setKinghwaReady] = useState(false);
+    const [kinghwaDl, setKinghwaDl] = useState<{ loaded: number; total: number } | null>(null);
+    const [kinghwaErr, setKinghwaErr] = useState('');
+    const kinghwaAbort = useRef<AbortController | null>(null);
+    const customFontReady = loadedFontIds.includes(customFontVer);
+    const readerFontFamily = readerFont === 'custom' ? (customFontVer ? customFontFamily(customFontVer) : undefined) : readerFont === 'kinghwa' ? KINGHWA_FAMILY : undefined;
+    const readerFontReady = readerFont === 'custom' ? customFontReady : readerFont === 'kinghwa' ? kinghwaReady : true;
+    const fontSig = readerFont === 'custom' ? `custom${customFontVer}` : readerFont;
+    const resetReaderFont = () => { setReaderFont('default'); lsSet('coread-font', 'default'); };
+    useEffect(() => {
+        let url: string | null = null, gone = false;
+        assetGet('bg-image').then(b => {
+            if (gone) return;
+            if (b) { url = URL.createObjectURL(b); setReaderBgImage(url); }
+            else setReaderPaper(p => p === 'image' ? 'plain' : p);
+        });
+        return () => { gone = true; if (url) URL.revokeObjectURL(url); };
+    }, []);
+    const addKinghwaFace = async (blob: Blob) => {
+        const src = URL.createObjectURL(blob);
+        try {
+            const face = new FontFace('KingHwaOldSong', `url(${src})`);
+            await face.load();
+            document.fonts.add(face);
+            setKinghwaReady(true);
+            return true;
+        } catch (e) { console.error('[coread] kinghwa font load failed', e); return false; }
+        finally { URL.revokeObjectURL(src); }
+    };
+    useEffect(() => {
+        if (readerFont !== 'kinghwa') return;
+        let gone = false;
+        (async () => {
+            const b = await assetGet(KINGHWA_KEY);
+            if (gone) return;
+            if (!b || !await addKinghwaFace(b)) { if (!gone) resetReaderFont(); }
+        })();
+        return () => { gone = true; };
+    }, []);
+    const pickKinghwa = async () => {
+        if (kinghwaDl) return;
+        setKinghwaErr('');
+        if (kinghwaReady) { setReaderFont('kinghwa'); lsSet('coread-font', 'kinghwa'); return; }
+        const ac = new AbortController();
+        kinghwaAbort.current = ac;
+        setKinghwaDl({ loaded: 0, total: 0 });
+        try {
+            let blob = await assetGet(KINGHWA_KEY);
+            if (!blob) {
+                blob = await fetchFontBlob(KINGHWA_URL, (loaded, total) => setKinghwaDl({ loaded, total }), ac.signal);
+                if (ac.signal.aborted) return;
+                if (!looksLikeFont(new Uint8Array(await blob.slice(0, 4).arrayBuffer()))) throw new Error('下回来的不是字体文件');
+                if (!await assetSet(KINGHWA_KEY, blob)) setReaderTip('字体存不进浏览器，这次能用，下次要重新下');
+            }
+            if (!await addKinghwaFace(blob)) throw new Error('这个浏览器装不上这款字体');
+            if (ac.signal.aborted) return;
+            setReaderFont('kinghwa'); lsSet('coread-font', 'kinghwa');
+        } catch (e: any) {
+            if (!ac.signal.aborted) setKinghwaErr(`京华老宋没下下来：${e?.message || e}`);
+        } finally {
+            if (kinghwaAbort.current === ac) { kinghwaAbort.current = null; setKinghwaDl(null); }
+        }
+    };
+    const cancelKinghwa = () => { kinghwaAbort.current?.abort(); kinghwaAbort.current = null; setKinghwaDl(null); };
+    useEffect(() => { lsSet('coread-fonts-custom', JSON.stringify(customFonts)); }, [customFonts]);
+    useEffect(() => {
+        let gone = false;
+        for (const f of customFonts) {
+            if (loadedFontIds.includes(f.id)) continue;
+            (async () => {
+                const b = await assetGet(`custom-font-${f.id}`);
+                if (gone) return;
+                try {
+                    if (!b) throw new Error('file missing');
+                    const face = new FontFace(`CoreadFont-${f.id}`, await b.arrayBuffer());
+                    await face.load();
+                    if (gone) return;
+                    document.fonts.add(face);
+                    setLoadedFontIds(prev => prev.includes(f.id) ? prev : [...prev, f.id]);
+                } catch (e) {
+                    console.error('[coread] custom font load failed', f.id, e);
+                    // 文件没了或装不上：从列表里拿掉，正在用它就退回默认字体，免得分页一直等它
+                    if (!gone) removeCustomFont(f.id);
+                }
+            })();
+        }
+        return () => { gone = true; };
+    }, [customFonts]);
+    const [fontSheetPhase, setFontSheetPhase] = useState<'closed' | 'open' | 'closing'>('closed');
+    const [fontDelId, setFontDelId] = useState('');
+    const [fontRename, setFontRename] = useState<{ id: string; text: string } | null>(null);
+    const [readerTip, setReaderTip] = useState('');
+    useEffect(() => {
+        if (!readerTip) return;
+        const t = setTimeout(() => setReaderTip(''), 2600);
+        return () => clearTimeout(t);
+    }, [readerTip]);
+    const [fontUrl, setFontUrl] = useState('');
+    const [fontDl, setFontDl] = useState<{ loaded: number; total: number } | null>(null);
+    const [fontDlErr, setFontDlErr] = useState('');
+    const fontDlAbort = useRef<AbortController | null>(null);
+    const pickCustomFont = (id: string) => {
+        lsSet('coread-font-custom-ver', id); setCustomFontVer(id);
+        setReaderFont('custom'); lsSet('coread-font', 'custom');
+    };
+    const saveCustomFont = async (blob: Blob, name: string) => {
+        if (!looksLikeFont(new Uint8Array(await blob.slice(0, 4).arrayBuffer()))) { setFontDlErr('这不是字体文件，要 ttf / otf / woff'); return false; }
+        const id = String(Date.now());
+        if (!await assetSet(`custom-font-${id}`, blob)) { setFontDlErr('字体存不进去，可能空间不够'); return false; }
+        const display = await readFontDisplayName(blob);
+        setCustomFonts(prev => [...prev, { id, name: display || fontNameFrom(name), named: true }]);
+        pickCustomFont(id);
+        setFontUrl(''); setFontDlErr('');
+        return true;
+    };
+    const removeCustomFont = async (id: string) => {
+        setCustomFonts(prev => prev.filter(f => f.id !== id));
+        setLoadedFontIds(prev => prev.filter(x => x !== id));
+        for (const f of Array.from(document.fonts)) if (f.family.replace(/['"]/g, '') === `CoreadFont-${id}`) document.fonts.delete(f);
+        await assetDel(`custom-font-${id}`);
+        if (customFontVer === id) {
+            const rest = customFonts.filter(f => f.id !== id);
+            if (rest.length) pickCustomFont(rest[rest.length - 1].id);
+            else { lsSet('coread-font-custom-ver', ''); setCustomFontVer(''); if (readerFont === 'custom') resetReaderFont(); }
+        }
+    };
+    const importReaderFont = async () => {
+        const file = await pickOneFile('.ttf,.otf,.woff,.woff2,font/*');
+        if (file) await saveCustomFont(file, file.name);
+    };
+    const downloadReaderFont = async () => {
+        const url = toRawFontUrl(fontUrl);
+        if (!/^https?:\/\//i.test(url)) { setFontDlErr('链接要 http 或 https 开头'); return; }
+        const ac = new AbortController();
+        fontDlAbort.current = ac;
+        setFontDlErr(''); setFontDl({ loaded: 0, total: 0 });
+        try {
+            const blob = await fetchFontBlob(url, (loaded, total) => setFontDl({ loaded, total }), ac.signal);
+            if (!ac.signal.aborted) await saveCustomFont(blob, url);
+        } catch (e: any) {
+            if (!ac.signal.aborted) setFontDlErr(`下载失败：${e?.message || e}`);
+        } finally {
+            if (fontDlAbort.current === ac) { fontDlAbort.current = null; setFontDl(null); }
+        }
+    };
+    const cancelFontDownload = () => { fontDlAbort.current?.abort(); fontDlAbort.current = null; setFontDl(null); };
+    const openFontSheet = () => { setFontDelId(''); setFontRename(null); setFontDlErr(''); setFontSheetPhase('open'); };
+    const closeFontSheet = () => {
+        cancelFontDownload(); setFontDelId(''); setFontRename(null);
+        setFontSheetPhase('closing'); setTimeout(() => setFontSheetPhase(p => p === 'closing' ? 'closed' : p), 240);
+    };
+    const commitFontRename = () => {
+        if (!fontRename) return;
+        const name = fontRename.text.trim().slice(0, 20);
+        if (name) setCustomFonts(prev => prev.map(f => f.id === fontRename.id ? { ...f, name, named: true } : f));
+        setFontRename(null);
+    };
+    const importReaderBg = async () => {
+        const file = await pickOneFile('image/*');
+        if (!file) return;
+        if (!await assetSet('bg-image', file)) { setReaderTip('图存不进去，可能空间不够'); return; }
+        setReaderBgImage(prev => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(file); });
+        setReaderPaper('image'); lsSet('coread-paper', 'image');
+    };
     const openReaderMenu = () => { setReaderMenuPhase('anim'); setTimeout(() => setReaderMenuPhase(p => p === 'anim' ? 'open' : p), 330); };
     const closeReaderMenu = () => { setReaderMenuPhase('closing'); setTimeout(() => setReaderMenuPhase(p => p === 'closing' ? 'closed' : p), 180); };
     const displayName = (from: string) => {
@@ -1106,7 +1413,7 @@ const StudyApp: React.FC = () => {
     // 同书只存一份分页缓存，value里带测量时的尺寸，读取时容差校验。
     // 不能把精确像素拼进key：手机WebView每次打开视口差±几px，key永远miss，导致每次进书全书重新measure。
     const prevAssistSigRef = useRef<string | null>(null);
-    const paginationCacheKey = activeBook ? `pagebreaks-v3-${activeBook.id}-fs${readerFontSize}${assistSig ? `-a${assistSig}` : ''}` : '';
+    const paginationCacheKey = activeBook ? `pagebreaks-v3-${activeBook.id}-fs${readerFontSize}${fontSig === 'default' ? '' : `-f${fontSig}`}${assistSig ? `-a${assistSig}` : ''}` : '';
     const imgHeightCache = useRef<Map<string, number>>(new Map());
 
     // 与 renderAssistText 同结构（词 span + 裸文本标点），分页量出来的才和显示一致
@@ -1165,6 +1472,8 @@ const StudyApp: React.FC = () => {
         let cancelled = false;
         repaginatingRef.current = true;
         const run = async () => {
+            // 选的字体还没装进页面就先不排，装好后这段会重跑
+            if (!readerFontReady) return;
             await (document.fonts as any)?.ready?.catch(() => {});
             await new Promise<void>(r => requestAnimationFrame(() => r()));
             if (cancelled || !measureRef.current) return;
@@ -1547,12 +1856,14 @@ const StudyApp: React.FC = () => {
         const startTimer = assistChanged ? setTimeout(run, 300) : null;
         if (!startTimer) run();
         return () => { cancelled = true; if (startTimer) clearTimeout(startTimer); };
-    }, [mode, allParas, readerContentWidth, readerSize.height, readerFontSize, activeBook?.id, activeBook?.total_paragraphs, assistSig]);
+    }, [mode, allParas, readerContentWidth, readerSize.height, readerFontSize, activeBook?.id, activeBook?.total_paragraphs, assistSig, fontSig, readerFontReady]);
 
     useEffect(() => {
         if (allParas.length === 0 || pageBreaks.length === 0) {
             setPageFragments([]);
             setPageFragmentsRight([]);
+            setGhostFragments([]);
+            setGhostFragmentsRight([]);
             setParagraphs([]);
             setComments([]);
             currentParaIdxRef.current = null;
@@ -1583,6 +1894,9 @@ const StudyApp: React.FC = () => {
         const right = spread && page < pageBreaks.length ? buildFragments(page + 1) : [];
         setPageFragments(fragments);
         setPageFragmentsRight(right);
+        const n = pageBreaks.length;
+        setGhostFragments(spread ? (page > 1 ? buildFragments(page - 1) : []) : (page < n ? buildFragments(page + 1) : []));
+        setGhostFragmentsRight(spread && page + 2 <= n ? buildFragments(page + 2) : []);
         const visibleParas = [...fragments, ...right].map(f => allParas[f.sourceIdx]).filter((p, i, arr) => p && arr.indexOf(p) === i);
         setParagraphs(visibleParas);
         setComments(allComments);
@@ -1660,7 +1974,7 @@ const StudyApp: React.FC = () => {
         imgs.forEach(i => i.addEventListener('load', measure));
         document.fonts?.ready.then(() => { if (!cancelled) measure(); });
         return () => { cancelled = true; cancelAnimationFrame(raf1); cancelAnimationFrame(raf2); imgs.forEach(i => i.removeEventListener('load', measure)); };
-    }, [lineFocus, mode, readingLoading, focusPageKey, pageFragments, pageFragmentsRight, readerFontSize, readerNightMode, readerSize.width, readerSize.height, assistSig]);
+    }, [lineFocus, mode, readingLoading, focusPageKey, pageFragments, pageFragmentsRight, readerFontSize, readerNightMode, readerSize.width, readerSize.height, assistSig, fontSig, readerFontReady, readerPaper]);
 
     useEffect(() => {
         if (!lineFocus || mode !== 'reading') return;
@@ -2053,6 +2367,30 @@ const StudyApp: React.FC = () => {
         </>
     );
 
+    const renderGhost = (frags: PageFragment[], padding: string) => readerPaper === 'paper' && frags.length > 0 && (
+        <div aria-hidden data-line-skip style={{
+            position: 'absolute', inset: 0, zIndex: -1, padding, boxSizing: 'border-box', overflow: 'hidden',
+            transform: 'scaleX(-1)', pointerEvents: 'none', userSelect: 'none',
+            // 用透明字+字影做模糊：Safari 给 filter 层画边会在页侧留一道竖线
+            color: 'transparent', textShadow: readerNightMode ? '0 0 4px #d8d4cc' : '0 0 1.3px #3a3a3a', opacity: readerNightMode ? 0.022 : 0.07,
+        }}>
+            {frags.map((frag, visibleIndex) => {
+                const original = allParas[frag.sourceIdx] || frag;
+                if (/^\[IMG:[^\]]+\]$/.test(frag.content)) return null;
+                const heading = isHeading(original.content) && !frag.isPartialStart;
+                const chapterTitle = isChapterStart(original.content) && !frag.isPartialStart;
+                const paraFs = chapterTitle ? readerFontSize + 4 : original.content.trim().startsWith('# ') ? readerFontSize + 3 : original.content.trim().startsWith('## ') ? readerFontSize + 2 : readerFontSize;
+                const paraSp = assistSpacing(chapterTitle ? 2.2 : 1.85, chapterTitle ? 1 : 0.3, paraFs, assistSpacingLv);
+                return (
+                    <div key={`${frag.idx}-${frag.startOffset}`} style={{
+                        marginBottom: chapterTitle ? CHAPTER_GAP_BOTTOM : PARA_GAP, marginTop: chapterTitle && visibleIndex > 0 ? CHAPTER_GAP_TOP : 0,
+                        fontSize: paraFs, lineHeight: paraSp.lineHeight, letterSpacing: paraSp.letterSpacing,
+                        textIndent: (heading || chapterTitle || frag.isPartialStart) ? 0 : '1.5em', fontWeight: chapterTitle ? 800 : heading ? 700 : 400,
+                    }}>{frag.content.replace(/^#+\s*/, '')}</div>
+                );
+            })}
+        </div>
+    );
     const renderPageFragments = (frags: PageFragment[]) => frags.map((frag, visibleIndex) => {
                                     const original = allParas[frag.sourceIdx] || frag;
                                     const heading = isHeading(original.content) && !frag.isPartialStart;
@@ -2114,7 +2452,7 @@ const StudyApp: React.FC = () => {
     });
 
     return (
-        <div className="xiaowo-study coread-study" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', background: mode === 'reading' ? (readerNightMode ? '#1a1a1a' : '#fffcf3') : 'linear-gradient(145deg, #fbf9f6, #f5f1ee)', position: 'relative', overflow: 'hidden', filter: mode === 'reading' && readerBrightness < 100 ? `brightness(${readerBrightness / 100})` : undefined }}>
+        <div className="xiaowo-study coread-study" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', ...(mode === 'reading' ? readerPaperBg(readerNightMode, readerPaper, readerBgImage, paperTone) : { background: 'linear-gradient(145deg, #fbf9f6, #f5f1ee)' }), position: 'relative', overflow: 'hidden', filter: mode === 'reading' && readerBrightness < 100 ? `brightness(${readerBrightness / 100})` : undefined }}>
             <style>{`${STUDY_THEME_CSS}\n${COREAD_POP_CSS}\n@keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.05); } }`}</style>
             {mode !== 'reading' && <>
                 <div style={{ position: 'absolute', top: -70, right: -40, width: 210, height: 210, borderRadius: '50%', background: 'radial-gradient(circle, rgba(240,234,224,0.35), transparent 68%)', pointerEvents: 'none', filter: 'blur(12px)', opacity: 0.7 }} />
@@ -2156,7 +2494,7 @@ const StudyApp: React.FC = () => {
                     {/* Persistent book title — always visible, small grey text */}
                     <div style={{
                         paddingTop: 'calc(12px + env(safe-area-inset-top))', paddingLeft: 20, paddingRight: 20, paddingBottom: 6, textAlign: 'center', flexShrink: 0,
-                        background: readerNightMode ? '#1a1a1a' : '#fffcf3',
+                        background: readerPaper !== 'plain' ? 'transparent' : PLAIN_BG(readerNightMode),
                     }}>
                         <div style={{ fontSize: 11, color: readerNightMode ? '#666' : '#aaa', letterSpacing: 0.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {activeBook?.title || ''}
@@ -2182,7 +2520,8 @@ const StudyApp: React.FC = () => {
             <div ref={contentRef} data-testid="reader-surface" data-display-page={page} style={{
                 flex: 1, overflow: mode === 'reading' ? 'hidden' : 'auto', position: 'relative',
                 padding: mode === 'reading' ? '0' : '8px 20px 32px',
-                background: mode === 'reading' ? (readerNightMode ? '#1a1a1a' : '#fffcf3') : 'transparent',
+                background: mode === 'reading' && readerPaper === 'plain' ? PLAIN_BG(readerNightMode) : 'transparent',
+                fontFamily: mode === 'reading' ? readerFontFamily : undefined,
                 touchAction: mode === 'reading' ? 'pan-y' : undefined,
                 overscrollBehaviorX: mode === 'reading' ? 'none' : undefined,
                 WebkitTapHighlightColor: mode === 'reading' ? 'transparent' : undefined,
@@ -2314,12 +2653,14 @@ const StudyApp: React.FC = () => {
                                             width: readerContentWidth + READER_HORIZONTAL_PADDING + SPREAD_GUTTER / 2,
                                             flexShrink: 0, minHeight: pageHeight || undefined, boxSizing: 'border-box', overflow: 'hidden', position: 'relative',
                                         }}>
+                                            {renderGhost(i === 0 ? ghostFragments : ghostFragmentsRight, i === 0 ? SPREAD_LEFT_PADDING : SPREAD_RIGHT_PADDING)}
                                             {renderPageFragments(frags)}
                                         </div>
                                     ))}
                                 </div>
                             ) : (
                             <div data-page-content style={{ padding: READER_PAGE_PADDING, width: readerContentWidth + READER_HORIZONTAL_PADDING, maxWidth: '100%', margin: '0 auto', minHeight: pageHeight || undefined, boxSizing: 'border-box', overflow: 'hidden', position: 'relative', zIndex: 1 }}>
+                                {renderGhost(ghostFragments, READER_PAGE_PADDING)}
                                 {renderPageFragments(pageFragments)}
                             </div>
                             )
@@ -2353,7 +2694,7 @@ const StudyApp: React.FC = () => {
                     return (
                         <>
                             <div aria-hidden style={{
-                                ...focusGlassStyle(readerNightMode), position: 'absolute', zIndex: 0,
+                                ...focusGlassStyle(readerNightMode, readerPaper, readerBgImage, paperTone), position: 'absolute', zIndex: 0,
                                 left: colL - 10, width: colR - colL + 20, top, height: bottom - top,
                                 transition: `top ${ease}, height ${ease}`,
                             }} />
@@ -2684,6 +3025,63 @@ const StudyApp: React.FC = () => {
                                                 <ReaderSegPill night={readerNightMode} value={pageTurnMode} options={[['滑动', 'swipe'], ['点按', 'tap']]}
                                                     onChange={(val) => { setPageTurnMode(val); localStorage.setItem('coread-page-turn-mode', val); }} />
                                             </div>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 14 }}>
+                                                <span style={{ fontSize: 13, fontWeight: 600, color: sInk, flexShrink: 0 }}>纸张</span>
+                                                <ReaderSegPill<PaperMode> night={readerNightMode} value={readerPaper} options={[['素色', 'plain'], ['纸质书', 'paper'], ['背景图', 'image']]}
+                                                    onChange={(val) => {
+                                                        // 背景图：还没挑过、或已经选着再点一下，就去挑图
+                                                        if (val === 'image' && (!readerBgImage || readerPaper === 'image')) { importReaderBg(); return; }
+                                                        setReaderPaper(val); lsSet('coread-paper', val);
+                                                    }} />
+                                            </div>
+                                            {readerPaper === 'paper' && !readerNightMode && (
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 14 }}>
+                                                    <span style={{ fontSize: 13, fontWeight: 600, color: sInk, flexShrink: 0 }}>纸色</span>
+                                                    <div style={{ flex: 1, display: 'flex', gap: 12 }}>
+                                                        {(['light', 'mid', 'deep'] as PaperTone[]).map(t => (
+                                                            <button key={t} aria-label={{ light: '浅', mid: '中', deep: '深' }[t]}
+                                                                onClick={() => { setPaperTone(t); lsSet('coread-paper-tone', t); }}
+                                                                style={{
+                                                                    flex: 1, height: 34, borderRadius: 999, cursor: 'pointer', padding: 0,
+                                                                    backgroundColor: PAPER_TONES[t], backgroundImage: `url(${PAPER_GRAIN()})`, backgroundSize: '160px 160px',
+                                                                    border: 'none',
+                                                                    boxShadow: paperTone === t ? '0 0 0 2.5px #fff, 0 2px 9px rgba(40,35,25,0.32)' : 'inset 0 0 0 1px rgba(60,55,45,0.10)',
+                                                                    transition: 'box-shadow .25s',
+                                                                    fontSize: 12, color: '#6a6458', fontWeight: paperTone === t ? 700 : 400,
+                                                                }}>{{ light: '浅', mid: '中', deep: '深' }[t]}</button>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            )}
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 14 }}>
+                                                <span style={{ fontSize: 13, fontWeight: 600, color: sInk, flexShrink: 0 }}>字体</span>
+                                                <ReaderSegPill<ReaderFont> night={readerNightMode} value={readerFont}
+                                                    options={[['默认', 'default'], ['京华老宋', 'kinghwa'], ['导入', 'custom']]}
+                                                    fonts={[undefined, kinghwaReady ? KINGHWA_FAMILY : undefined, customFontReady ? customFontFamily(customFontVer) : undefined]}
+                                                    onChange={(val) => {
+                                                        if (val === 'kinghwa') { pickKinghwa(); return; }
+                                                        if (val === 'custom') {
+                                                            if (customFontVer && customFonts.some(f => f.id === customFontVer)) { setReaderFont('custom'); lsSet('coread-font', 'custom'); }
+                                                            openFontSheet();
+                                                            return;
+                                                        }
+                                                        setReaderFont(val); lsSet('coread-font', val);
+                                                    }} />
+                                            </div>
+                                            {/* 京华老宋第一次用要下 36 MB 原文件，进度和取消放在字体这行下面 */}
+                                            {kinghwaDl && (
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
+                                                    <div style={{ flex: 1, height: 5, borderRadius: 999, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.08)', overflow: 'hidden' }}>
+                                                        <div style={{ height: '100%', borderRadius: 999, width: kinghwaDl.total > 0 ? `${Math.min(100, kinghwaDl.loaded / kinghwaDl.total * 100)}%` : '30%', background: sInk, transition: 'width .2s', animation: kinghwaDl.total > 0 ? undefined : 'cr-font-indet 1.2s ease-in-out infinite' }} />
+                                                    </div>
+                                                    <span style={{ fontSize: 12, color: sInk2, flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                                                        京华老宋 {kinghwaDl.total > 0 ? `${(kinghwaDl.loaded / 1048576).toFixed(1)} / ${(kinghwaDl.total / 1048576).toFixed(1)} MB` : kinghwaDl.loaded > 0 ? `${(kinghwaDl.loaded / 1048576).toFixed(1)} MB` : '准备下载'}
+                                                    </span>
+                                                    <button onClick={cancelKinghwa} style={{ flexShrink: 0, height: 26, padding: '0 12px', borderRadius: 999, border: 'none', cursor: 'pointer', fontSize: 12, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.08)', color: sInk2 }}>取消</button>
+                                                    <style>{'@keyframes cr-font-indet{0%{margin-left:-30%}100%{margin-left:100%}}'}</style>
+                                                </div>
+                                            )}
+                                            {kinghwaErr && !kinghwaDl && <div style={{ marginTop: 8, fontSize: 12, lineHeight: 1.6, color: readerNightMode ? '#e39a8f' : '#b5544a', wordBreak: 'break-all' }}>{kinghwaErr}</div>}
                                             {/* 版式：横屏够宽时摊成左右两页 */}
                                             <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 14 }}>
                                                 <span style={{ fontSize: 13, fontWeight: 600, color: sInk, flexShrink: 0 }}>版式</span>
@@ -2695,6 +3093,112 @@ const StudyApp: React.FC = () => {
                                 })()}
                             </div>
                         </>
+                    )}
+
+                    {/* 我的字体抽屉：叠在阅读设置上面，导入的字体全在这里挑、改名、删、加 */}
+                    {fontSheetPhase !== 'closed' && (() => {
+                        const night = readerNightMode;
+                        const sInk = night ? '#ddd' : INK, sInk2 = night ? '#888' : INK2;
+                        const pillBg = night ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.08)';
+                        const lift: React.CSSProperties = { background: night ? '#3a3a3a' : '#fff', boxShadow: '0 1px 6px rgba(40,35,25,0.22)' };
+                        const softBtn = (on: boolean): React.CSSProperties => ({
+                            flexShrink: 0, height: 36, padding: '0 18px', borderRadius: 999, border: 'none', cursor: on ? 'pointer' : 'default',
+                            ...lift, fontSize: 13, fontWeight: 600, color: sInk, whiteSpace: 'nowrap', opacity: on ? 1 : 0.4, transition: 'opacity .2s',
+                        });
+                        const miniBtn: React.CSSProperties = { flexShrink: 0, height: 28, padding: '0 12px', borderRadius: 999, border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' };
+                        const iconBtn: React.CSSProperties = { flexShrink: 0, width: 30, height: 30, borderRadius: '50%', border: 'none', background: 'none', color: sInk2, cursor: 'pointer', padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' };
+                        const warn = night ? '#e39a8f' : '#b5544a';
+                        const pct = fontDl && fontDl.total > 0 ? Math.min(100, fontDl.loaded / fontDl.total * 100) : 0;
+                        const mb = (n: number) => (n / 1048576).toFixed(1);
+                        const canDl = !fontDl && !!fontUrl.trim();
+                        return (
+                            <>
+                                <div className={fontSheetPhase === 'closing' ? 'cr-scrim-out' : 'cr-scrim-in'}
+                                    onClick={(e) => { e.stopPropagation(); if (!fontDl) closeFontSheet(); }}
+                                    style={{ ...readerScrimStyle(night), zIndex: 27 }} />
+                                <div onClick={(e) => e.stopPropagation()}
+                                    className={'hy-shelf ' + (fontSheetPhase === 'closing' ? 'cr-sheet-out' : 'cr-sheet-in')}
+                                    style={{ ...readerSheetStyle(night), zIndex: 28, maxHeight: 'min(64vh, calc(100% - 16px))', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' }}>
+                                    <ReaderSheetHeader title="我的字体" night={night} onClose={closeFontSheet} style={{ flexShrink: 0 }} />
+                                    <div className="no-scrollbar" style={{ flex: '0 1 auto', minHeight: 0, overflowY: 'auto', overflowX: 'hidden', display: 'flex', flexDirection: 'column', gap: 6, margin: '0 -4px', padding: '2px 4px 6px' }}>
+                                        {customFonts.length === 0 && (
+                                            <div style={{ padding: '14px 0 10px', textAlign: 'center', fontSize: 12, lineHeight: 1.7, color: sInk2 }}>还没有导入的字体<br />贴一个链接，或者挑一个字体文件</div>
+                                        )}
+                                        {customFonts.map(f => {
+                                            const on = readerFont === 'custom' && customFontVer === f.id;
+                                            const rowSt: React.CSSProperties = { flexShrink: 0, display: 'flex', alignItems: 'center', gap: 4, height: 46, padding: '0 8px 0 14px', borderRadius: 16, boxSizing: 'border-box', transition: 'background .25s, box-shadow .25s', ...(on ? lift : { background: pillBg }) };
+                                            if (fontDelId === f.id) return (
+                                                <div key={f.id} style={{ ...rowSt, gap: 8 }}>
+                                                    <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: sInk, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>删掉「{f.name}」？</span>
+                                                    <button onClick={() => setFontDelId('')} style={{ ...miniBtn, background: pillBg, color: sInk2 }}>留着</button>
+                                                    <button onClick={() => { setFontDelId(''); removeCustomFont(f.id); }} style={{ ...miniBtn, background: night ? 'rgba(227,154,143,0.16)' : 'rgba(181,84,74,0.10)', color: warn }}>删掉</button>
+                                                </div>
+                                            );
+                                            if (fontRename?.id === f.id) return (
+                                                <div key={f.id} style={{ ...rowSt, gap: 8 }}>
+                                                    <input autoFocus value={fontRename.text} maxLength={20}
+                                                        onChange={(e) => setFontRename({ id: f.id, text: e.target.value })}
+                                                        onKeyDown={(e) => { if (e.key === 'Enter') commitFontRename(); else if (e.key === 'Escape') setFontRename(null); }}
+                                                        style={{ flex: 1, minWidth: 0, height: 30, padding: 0, border: 'none', borderBottom: `1px solid ${night ? 'rgba(255,255,255,0.25)' : 'rgba(60,55,45,0.25)'}`, background: 'none', outline: 'none', color: sInk, fontSize: 14, borderRadius: 0 }} />
+                                                    <button onClick={() => setFontRename(null)} style={{ ...miniBtn, background: pillBg, color: sInk2 }}>算了</button>
+                                                    <button onClick={commitFontRename} style={{ ...miniBtn, ...lift, color: sInk }}>好</button>
+                                                </div>
+                                            );
+                                            return (
+                                                <div key={f.id} style={rowSt}>
+                                                    <button onClick={() => pickCustomFont(f.id)}
+                                                        style={{
+                                                            flex: 1, minWidth: 0, height: '100%', padding: 0, border: 'none', background: 'none', cursor: 'pointer', textAlign: 'left',
+                                                            display: 'flex', alignItems: 'center', gap: 10, color: on ? sInk : sInk2,
+                                                        }}>
+                                                        <svg width="13" height="13" viewBox="0 0 13 13" fill="none" style={{ flexShrink: 0, opacity: on ? 1 : 0, transition: 'opacity .2s' }}><path d="M2.2 6.9l2.9 2.8 5.7-6.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg>
+                                                        <span style={{ minWidth: 0, fontFamily: loadedFontIds.includes(f.id) ? customFontFamily(f.id) : undefined, fontSize: 15, fontWeight: on ? 700 : 400, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.name}</span>
+                                                    </button>
+                                                    <button aria-label={`给${f.name}改名`} onClick={() => { setFontDelId(''); setFontRename({ id: f.id, text: f.name }); }} style={iconBtn}>
+                                                        <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M9.2 2.4l2.4 2.4-6.7 6.7-3 .6.6-3 6.7-6.7z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round"/></svg>
+                                                    </button>
+                                                    <button aria-label={`删掉${f.name}`} onClick={() => { setFontRename(null); setFontDelId(f.id); }} style={iconBtn}>
+                                                        <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M2.5 4h9M5.5 4V2.6h3V4M3.6 4l.6 7.4h5.6l.6-7.4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round"/></svg>
+                                                    </button>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                    <div style={{ flexShrink: 0, marginTop: 10, paddingTop: 14, borderTop: `1px solid ${night ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.08)'}` }}>
+                                        <div style={{ display: 'flex', gap: 8 }}>
+                                            <input value={fontUrl} onChange={(e) => setFontUrl(e.target.value)} disabled={!!fontDl}
+                                                onKeyDown={(e) => { if (e.key === 'Enter' && canDl) downloadReaderFont(); }}
+                                                placeholder="贴字体链接，GitHub 页面也行" inputMode="url" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+                                                style={{ flex: 1, minWidth: 0, height: 36, padding: '0 14px', borderRadius: 999, border: 'none', background: pillBg, color: sInk, fontSize: 13, outline: 'none', boxSizing: 'border-box' }} />
+                                            {fontDl
+                                                ? <button onClick={cancelFontDownload} style={{ ...softBtn(true), background: pillBg, boxShadow: 'none', fontWeight: 500, color: sInk2 }}>取消</button>
+                                                : <button onClick={downloadReaderFont} disabled={!canDl} style={softBtn(canDl)}>下载</button>}
+                                        </div>
+                                        {fontDl && (
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10, padding: '0 4px' }}>
+                                                <div style={{ flex: 1, height: 5, borderRadius: 999, background: pillBg, overflow: 'hidden' }}>
+                                                    <div style={{ height: '100%', borderRadius: 999, width: fontDl.total > 0 ? `${pct}%` : '30%', background: sInk, transition: 'width .2s', animation: fontDl.total > 0 ? undefined : 'cr-font-indet 1.2s ease-in-out infinite' }} />
+                                                </div>
+                                                <span style={{ fontSize: 12, color: sInk2, flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                                                    {fontDl.total > 0 ? `${mb(fontDl.loaded)} / ${mb(fontDl.total)} MB` : fontDl.loaded > 0 ? `${mb(fontDl.loaded)} MB` : '下载中'}
+                                                </span>
+                                                <style>{'@keyframes cr-font-indet{0%{margin-left:-30%}100%{margin-left:100%}}'}</style>
+                                            </div>
+                                        )}
+                                        {fontDlErr && <div style={{ marginTop: 8, padding: '0 4px', fontSize: 12, color: warn, wordBreak: 'break-all' }}>{fontDlErr}</div>}
+                                        <button onClick={importReaderFont} disabled={!!fontDl} style={{ ...softBtn(!fontDl), width: '100%', marginTop: 10 }}>从文件里挑一个</button>
+                                    </div>
+                                </div>
+                            </>
+                        );
+                    })()}
+
+                    {readerTip && (
+                        <div className="cr-pop-sm-c" style={{
+                            position: 'absolute', top: 'calc(env(safe-area-inset-top, 0px) + 18px)', left: '50%', transform: 'translateX(-50%)', zIndex: 40, pointerEvents: 'none',
+                            maxWidth: 'calc(100% - 48px)', padding: '9px 18px', borderRadius: 999, fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                            background: readerNightMode ? '#ebe8e1' : 'hsl(40,8%,16%)', color: readerNightMode ? '#222' : '#fff', boxShadow: '0 4px 20px rgba(0,0,0,0.18)',
+                        }}>{readerTip}</div>
                     )}
 
                     {/* 辅助阅读抽屉：壳与阅读设置同款；示范文字走正文同一套渲染 */}

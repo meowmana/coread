@@ -313,6 +313,22 @@ function toast(msg: string) {
 }
 
 // 阅读页共用开关：≡ 菜单阅读钟、辅助阅读抽屉同款
+const ReaderRange: React.FC<{ label: string; value: number; min: number; max: number; night: boolean; onChange: (v: number) => void }> = ({ label, value, min, max, night, onChange }) => {
+    const pct = (value - min) / (max - min);
+    return (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 14 }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: night ? '#ddd' : INK, flexShrink: 0 }}>{label}</span>
+            <div style={{ position: 'relative', flex: 1, height: 22, display: 'flex', alignItems: 'center' }}>
+                <div style={{ position: 'absolute', left: 0, right: 0, height: 3, borderRadius: 999, background: night ? 'rgba(255,255,255,0.18)' : 'rgba(60,55,45,0.16)' }}>
+                    <div style={{ width: `${pct * 100}%`, height: '100%', borderRadius: 999, background: night ? '#ccc' : INK }} />
+                </div>
+                <div style={{ position: 'absolute', left: `calc((100% - 20px) * ${pct})`, width: 20, height: 20, borderRadius: '50%', background: night ? '#ddd' : '#fff', boxShadow: '0 1px 5px rgba(40,35,25,0.25)', pointerEvents: 'none' }} />
+                <input type="range" aria-label={label} min={min} max={max} step={1} value={value} onChange={e => onChange(parseInt(e.target.value, 10))}
+                    style={{ position: 'absolute', inset: 0, width: '100%', opacity: 0, cursor: 'pointer', margin: 0 }} />
+            </div>
+        </div>
+    );
+};
 const ReaderSwitch: React.FC<{ on: boolean; night: boolean }> = ({ on, night }) => (
     <span style={{
         width: 40, height: 24, borderRadius: 12, position: 'relative', flexShrink: 0,
@@ -380,13 +396,33 @@ type PaperMode = 'plain' | 'paper' | 'image';
 type ReaderFont = 'default' | 'kinghwa' | 'custom';
 type PaperTone = 'light' | 'mid' | 'deep';
 const PLAIN_BG = (night: boolean) => night ? '#1a1a1a' : '#fffcf3';
+const BG_BLUR_MAX = 24, BG_VEIL_MAX = 90;
+// 整张图的平均亮度（0–255），读不出来给 null
+const imageLuma = async (file: Blob): Promise<number | null> => {
+    try {
+        const bmp = await createImageBitmap(file);
+        const c = document.createElement('canvas'); c.width = c.height = 24;
+        const g = c.getContext('2d'); if (!g) return null;
+        g.drawImage(bmp, 0, 0, 24, 24);
+        const d = g.getImageData(0, 0, 24, 24).data;
+        let sum = 0;
+        for (let i = 0; i < d.length; i += 4) sum += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+        return sum / 576;
+    } catch { return null; }
+};
+// 暗图 true、亮图 false；中间地带和读不出来的给 null
+const imageDark = (file: Blob): Promise<boolean | null> => imageLuma(file).then(l => l === null ? null : l < 95 ? true : l > 125 ? false : null);
 const PAPER_TONES: Record<PaperTone, string> = { light: '#e6e4e0', mid: '#dcd9d4', deep: '#d4d3d1' };
-// 白天一块透明纸纹叠在底色上，三档深浅只换底色；夜里用黑纸砖
+// 白天一块透明纸纹叠在底色上，三档深浅只换底色；夜里每档一块纸砖，越浅越暖，正文和纸背透字跟着换
+const NIGHT_TONES: Record<PaperTone, { bg: string; ink: string; head: string; ghost: number }> = {
+    light: { bg: '#2b2720', ink: '#d8cfbd', head: '#e6ddcb', ghost: 0.045 },
+    mid: { bg: '#24211b', ink: '#d3cbbb', head: '#e1d9c9', ghost: 0.035 },
+    deep: { bg: '#161616', ink: '#ccc', head: '#ddd', ghost: 0.022 },
+};
 const PAPER_GRAIN = () => `${import.meta.env.BASE_URL}reading-paper-grain.webp`;
-const PAPER_NIGHT = () => `${import.meta.env.BASE_URL}reading-paper-night.webp`;
+const PAPER_NIGHT = (tone: PaperTone) => `${import.meta.env.BASE_URL}reading-paper-night${tone === 'deep' ? '' : `-${tone}`}.webp`;
 const readerPaperBg = (night: boolean, paper: PaperMode, image: string | null, tone: PaperTone = 'mid'): React.CSSProperties =>
-    paper === 'paper' ? { backgroundColor: night ? '#161616' : PAPER_TONES[tone], backgroundImage: `url(${night ? PAPER_NIGHT() : PAPER_GRAIN()})`, backgroundSize: '320px 320px', backgroundRepeat: 'repeat' }
-    : paper === 'image' && image ? { backgroundColor: PLAIN_BG(night), backgroundImage: `url(${image})`, backgroundSize: 'cover', backgroundPosition: 'center' }
+    paper === 'paper' ? { backgroundColor: night ? NIGHT_TONES[tone].bg : PAPER_TONES[tone], backgroundImage: `url(${night ? PAPER_NIGHT(tone) : PAPER_GRAIN()})`, backgroundSize: '320px 320px', backgroundRepeat: 'repeat' }
     : { background: PLAIN_BG(night) };
 // 京华老宋不随仓库分发：第一次选它时从字体作者的 GitHub 仓库下载原文件，存在浏览器里
 const KINGHWA_FAMILY = "'KingHwaOldSong', serif";
@@ -638,7 +674,7 @@ const StudyApp: React.FC = () => {
     const [readerFontSize, setReaderFontSize] = useState(() => parseInt(localStorage.getItem('coread-font-size') || '14', 10));
     const [showFontPanel, setShowFontPanel] = useState(false);
     const [readerBrightness, setReaderBrightness] = useState(() => parseInt(localStorage.getItem('coread-brightness') || '100', 10));
-    const [readerNightMode, setReaderNightMode] = useState(() => localStorage.getItem('coread-night-mode') === 'true');
+    const [nightPref, setReaderNightMode] = useState(() => localStorage.getItem('coread-night-mode') === 'true');
     const [showSessionClock, setShowSessionClock] = useState(() => localStorage.getItem('coread-show-session-clock') === 'true');
     const [readerMenuPhase, setReaderMenuPhase] = useState<'closed' | 'anim' | 'open' | 'closing'>('closed');
     const [sheetPhase, setSheetPhase] = useState<'closed' | 'open' | 'closing'>('closed');
@@ -649,6 +685,12 @@ const StudyApp: React.FC = () => {
     // 纸张：素色｜纸质书（纸纹+背面透字）｜背景图；字体：默认｜京华老宋｜自己导入的
     const [readerPaper, setReaderPaper] = useState<PaperMode>(() => { const v = lsGet('coread-paper'); return v === 'paper' || v === 'image' ? v : 'plain'; });
     const [readerBgImage, setReaderBgImage] = useState<string | null>(null);
+    // 用了背景图，字色和盖在图上的那层只看图的明暗，不看日夜间；图不明不暗时才退回日夜间
+    const [bgDark, setBgDark] = useState<boolean | null>(null);
+    const bgRules = readerPaper === 'image' && !!readerBgImage && bgDark !== null;
+    const readerNightMode = bgRules ? bgDark : nightPref;
+    const [bgBlur, setBgBlur] = useState(() => { const v = parseInt(lsGet('coread-bg-blur') ?? '', 10); return v >= 0 && v <= BG_BLUR_MAX ? v : 6; });
+    const [bgVeil, setBgVeil] = useState(() => { const v = parseInt(lsGet('coread-bg-veil') ?? '', 10); return v >= 0 && v <= BG_VEIL_MAX ? v : 55; });
     const [paperTone, setPaperTone] = useState<PaperTone>(() => { const v = lsGet('coread-paper-tone'); return v === 'light' || v === 'deep' ? v : 'mid'; });
     const [readerFont, setReaderFont] = useState<ReaderFont>(() => { const v = lsGet('coread-font'); return v === 'kinghwa' || (v === 'custom' && loadCustomFontList().length) ? v as ReaderFont : 'default'; });
     const [customFonts, setCustomFonts] = useState<CustomFont[]>(loadCustomFontList);
@@ -667,7 +709,7 @@ const StudyApp: React.FC = () => {
         let url: string | null = null, gone = false;
         assetGet('bg-image').then(b => {
             if (gone) return;
-            if (b) { url = URL.createObjectURL(b); setReaderBgImage(url); }
+            if (b) { url = URL.createObjectURL(b); setReaderBgImage(url); imageDark(b).then(d => { if (!gone) setBgDark(d); }); }
             else setReaderPaper(p => p === 'image' ? 'plain' : p);
         });
         return () => { gone = true; if (url) URL.revokeObjectURL(url); };
@@ -817,6 +859,7 @@ const StudyApp: React.FC = () => {
         if (!await assetSet('bg-image', file)) { setReaderTip('图存不进去，可能空间不够'); return; }
         setReaderBgImage(prev => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(file); });
         setReaderPaper('image'); lsSet('coread-paper', 'image');
+        setBgDark(await imageDark(file));
     };
     const openReaderMenu = () => { setReaderMenuPhase('anim'); setTimeout(() => setReaderMenuPhase(p => p === 'anim' ? 'open' : p), 330); };
     const closeReaderMenu = () => { setReaderMenuPhase('closing'); setTimeout(() => setReaderMenuPhase(p => p === 'closing' ? 'closed' : p), 180); };
@@ -2372,7 +2415,7 @@ const StudyApp: React.FC = () => {
             position: 'absolute', inset: 0, zIndex: -1, padding, boxSizing: 'border-box', overflow: 'hidden',
             transform: 'scaleX(-1)', pointerEvents: 'none', userSelect: 'none',
             // 用透明字+字影做模糊：Safari 给 filter 层画边会在页侧留一道竖线
-            color: 'transparent', textShadow: readerNightMode ? '0 0 4px #d8d4cc' : '0 0 1.3px #3a3a3a', opacity: readerNightMode ? 0.022 : 0.07,
+            color: 'transparent', textShadow: readerNightMode ? '0 0 4px #d8d4cc' : '0 0 1.3px #3a3a3a', opacity: readerNightMode ? NIGHT_TONES[paperTone].ghost : 0.07,
         }}>
             {frags.map((frag, visibleIndex) => {
                 const original = allParas[frag.sourceIdx] || frag;
@@ -2424,7 +2467,7 @@ const StudyApp: React.FC = () => {
                                         <div key={`${frag.idx}-${frag.startOffset}-${frag.endOffset}`} style={{ position: 'relative', marginBottom: chapterTitle ? CHAPTER_GAP_BOTTOM : PARA_GAP, marginTop: chapterTitle && visibleIndex > 0 ? CHAPTER_GAP_TOP : 0 }}>
                                             <div data-para-idx={frag.idx} data-frag-start={frag.startOffset} data-frag-end={frag.endOffset} style={{
                                                 fontSize: paraFs,
-                                                lineHeight: paraSp.lineHeight, color: readerNightMode ? (heading ? '#ddd' : '#ccc') : (heading ? '#222' : '#333'),
+                                                lineHeight: paraSp.lineHeight, color: readerNightMode ? (readerPaper === 'paper' ? NIGHT_TONES[paperTone][heading ? 'head' : 'ink'] : heading ? '#ddd' : '#ccc') : (heading ? '#222' : '#333'),
                                                 letterSpacing: paraSp.letterSpacing, textIndent: (heading || chapterTitle || frag.isPartialStart) ? 0 : '1.5em',
                                                 fontWeight: chapterTitle ? 800 : heading ? 700 : 400, marginBottom: heading ? 4 : 0,
                                                 textAlign: chapterTitle ? 'center' : undefined,
@@ -2452,7 +2495,12 @@ const StudyApp: React.FC = () => {
     });
 
     return (
-        <div className="xiaowo-study coread-study" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', ...(mode === 'reading' ? readerPaperBg(readerNightMode, readerPaper, readerBgImage, paperTone) : { background: 'linear-gradient(145deg, #fbf9f6, #f5f1ee)' }), position: 'relative', overflow: 'hidden', filter: mode === 'reading' && readerBrightness < 100 ? `brightness(${readerBrightness / 100})` : undefined }}>
+        <div className="xiaowo-study coread-study" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', ...(mode === 'reading' ? readerPaperBg(readerNightMode, readerPaper, readerBgImage, paperTone) : { background: 'linear-gradient(145deg, #fbf9f6, #f5f1ee)' }), position: 'relative', overflow: 'hidden', isolation: 'isolate', filter: mode === 'reading' && readerBrightness < 100 ? `brightness(${readerBrightness / 100})` : undefined }}>
+            {mode === 'reading' && readerPaper === 'image' && readerBgImage && <>
+                {/* 糊过的图四边会透出底色，往外多铺一圈 */}
+                <div aria-hidden style={{ position: 'absolute', inset: -bgBlur * 2, zIndex: -1, pointerEvents: 'none', backgroundImage: `url(${readerBgImage})`, backgroundSize: 'cover', backgroundPosition: 'center', filter: bgBlur ? `blur(${bgBlur}px)` : undefined }} />
+                <div aria-hidden style={{ position: 'absolute', inset: 0, zIndex: -1, pointerEvents: 'none', background: PLAIN_BG(readerNightMode), opacity: bgVeil / 100 }} />
+            </>}
             <style>{`${STUDY_THEME_CSS}\n${COREAD_POP_CSS}\n@keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.05); } }`}</style>
             {mode !== 'reading' && <>
                 <div style={{ position: 'absolute', top: -70, right: -40, width: 210, height: 210, borderRadius: '50%', background: 'radial-gradient(circle, rgba(240,234,224,0.35), transparent 68%)', pointerEvents: 'none', filter: 'blur(12px)', opacity: 0.7 }} />
@@ -3010,7 +3058,7 @@ const StudyApp: React.FC = () => {
                                                     A<span style={{ fontSize: 10, verticalAlign: 'super' }}>+</span>
                                                 </button>
                                             </div>
-                                            <div style={{ display: 'flex', gap: 8 }}>
+                                            <div style={{ display: 'flex', gap: 8, ...(bgRules ? { opacity: 0.4, pointerEvents: 'none' } : null) }} title={bgRules ? '用着背景图时，字色跟着图走' : undefined}>
                                                 <button onClick={() => { setReaderNightMode(false); localStorage.setItem('coread-night-mode', 'false'); }}
                                                     style={{ flex: 1, padding: '9px 18px 9px 0', borderRadius: 999, border: `1.5px solid ${!readerNightMode ? INK : (readerNightMode ? 'rgba(255,255,255,0.12)' : 'rgba(60,55,45,0.10)')}`, background: !readerNightMode ? 'rgba(60,55,45,0.07)' : 'transparent', cursor: 'pointer', fontSize: 13, color: !readerNightMode ? INK : (readerNightMode ? '#888' : INK2), fontWeight: !readerNightMode ? 600 : 500, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
                                                     <svg width="13" height="13" viewBox="0 0 13 13" fill="none" style={{ display: 'block', flexShrink: 0 }}><circle cx="6.5" cy="6.5" r="2.4" stroke="currentColor" strokeWidth="1.2"/><path d="M6.5 1.4v1M6.5 10.6v1M1.4 6.5h1M10.6 6.5h1M2.9 2.9l.7.7M9.4 9.4l.7.7M10.1 2.9l-.7.7M3.6 9.4l-.7.7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/></svg>日间
@@ -3034,7 +3082,11 @@ const StudyApp: React.FC = () => {
                                                         setReaderPaper(val); lsSet('coread-paper', val);
                                                     }} />
                                             </div>
-                                            {readerPaper === 'paper' && !readerNightMode && (
+                                            {readerPaper === 'image' && readerBgImage && <>
+                                                <ReaderRange label="模糊" night={readerNightMode} value={bgBlur} min={0} max={BG_BLUR_MAX} onChange={v => { setBgBlur(v); lsSet('coread-bg-blur', String(v)); }} />
+                                                <ReaderRange label="淡化" night={readerNightMode} value={bgVeil} min={0} max={BG_VEIL_MAX} onChange={v => { setBgVeil(v); lsSet('coread-bg-veil', String(v)); }} />
+                                            </>}
+                                            {readerPaper === 'paper' && (
                                                 <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 14 }}>
                                                     <span style={{ fontSize: 13, fontWeight: 600, color: sInk, flexShrink: 0 }}>纸色</span>
                                                     <div style={{ flex: 1, display: 'flex', gap: 12 }}>
@@ -3043,11 +3095,11 @@ const StudyApp: React.FC = () => {
                                                                 onClick={() => { setPaperTone(t); lsSet('coread-paper-tone', t); }}
                                                                 style={{
                                                                     flex: 1, height: 34, borderRadius: 999, cursor: 'pointer', padding: 0,
-                                                                    backgroundColor: PAPER_TONES[t], backgroundImage: `url(${PAPER_GRAIN()})`, backgroundSize: '160px 160px',
+                                                                    backgroundColor: readerNightMode ? NIGHT_TONES[t].bg : PAPER_TONES[t], backgroundImage: `url(${readerNightMode ? PAPER_NIGHT(t) : PAPER_GRAIN()})`, backgroundSize: '160px 160px',
                                                                     border: 'none',
-                                                                    boxShadow: paperTone === t ? '0 0 0 2.5px #fff, 0 2px 9px rgba(40,35,25,0.32)' : 'inset 0 0 0 1px rgba(60,55,45,0.10)',
+                                                                    boxShadow: paperTone === t ? (readerNightMode ? '0 0 0 2px #cfc8ba, 0 2px 9px rgba(0,0,0,0.5)' : '0 0 0 2.5px #fff, 0 2px 9px rgba(40,35,25,0.32)') : `inset 0 0 0 1px ${readerNightMode ? 'rgba(255,255,255,0.14)' : 'rgba(60,55,45,0.10)'}`,
                                                                     transition: 'box-shadow .25s',
-                                                                    fontSize: 12, color: '#6a6458', fontWeight: paperTone === t ? 700 : 400,
+                                                                    fontSize: 12, color: readerNightMode ? '#b5ad9d' : '#6a6458', fontWeight: paperTone === t ? 700 : 400,
                                                                 }}>{{ light: '浅', mid: '中', deep: '深' }[t]}</button>
                                                         ))}
                                                     </div>

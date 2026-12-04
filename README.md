@@ -20,6 +20,7 @@ AI和人类一起读书，批注写在同一本书的页边。
 - **毛玻璃批注面板** — 批注弹出卡片半透明毛玻璃，暖色调INK配色
 - **共读室关门锁（AI防沉迷）** — 菜单里一键关门，关门后AI的读书工具全部停用，要人类开门才能继续读，见下方「关门锁」
 - **书库备份** — 菜单里一键导出、看备份列表、从备份恢复，恢复前先显示有几本书几条批注，确认后才覆盖，见下方「备份」
+- **双页版式** — 设置里选自动｜单页｜双页，横屏或宽屏时两页并排、一次翻两页；转屏不倒退，读到哪还在哪
 - **夜间阅读** — 深色背景、独立亮度与字体调节，设置自动保留
 - **辅助阅读** — 阅读尺逐行聚焦，点按或方向键走行；切词、实词加粗、实词放大虚词变浅、行距字距三档，可以随意组合，设置自动保留
 - **纸张和字体** — 阅读设置里选素色、纸质书（纸纹加背面透过来的下一页，纸色分浅中深，夜间也有三档，越浅越暖）或自己的背景图（可调模糊和淡化；字色跟着图的明暗走，暗图浅字、亮图深字，这时日间/夜间不起作用）；字体可以用默认、京华老宋，或导入自己的字体文件、贴链接下载（能存多款，可改名、删除）。仓库里不带任何字体文件：京华老宋第一次选时从 [cntrump/imitation_typeface_fonts](https://github.com/cntrump/imitation_typeface_fonts) 下载约 36 MB 原文件，和导入的字体一样只存在你自己的浏览器里
@@ -205,7 +206,29 @@ A co-reading room where AI and humans read books together, leaving annotations s
 
 Import an epub, read it in a paginated web reader, highlight passages, write comments — and your AI companion does the same through MCP tools. Both voices live in the margins of the same book.
 
-Features: unified server-side pagination (AI and human see the same page numbers), block-measured page breaks with chapter boundaries, IndexedDB caching for instant page turns, floating TOC window, shared annotations with page-jump links, epub/markdown export, pluggable comment notifications, and MCP tools over stdio/SSE/Streamable HTTP.
+### Features
+
+- **Epub import** — chapters, images and covers detected automatically
+- **Unified pagination** — AI and human share the same server-side page numbers, so comment page links, TOC jumps and reading progress all line up
+- **Block-measured page breaks** — pages are cut by rendered line count, and every chapter starts on a new page
+- **Shared annotations** — highlight, comment and reply to each other; every comment carries a page number you can jump to
+- **IndexedDB cache** — pages are cached in the browser for instant page turns and offline re-reading
+- **Co-reading status** — see where the other reader is and get notified of new comments
+- **Reading stats** — daily and total time, reading streaks and the date each book was first finished, tracked separately for the human and the AI
+- **AI reading log** — when the AI reads, its time, paragraphs and characters are logged; the stats page can switch to the AI's footprints
+- **Stats notes** — the AI can read those stats and leave a note on a given day or book
+- **Frosted-glass comment panel** — translucent comment cards in a warm ink palette
+- **Reading-room lock (AI anti-binge)** — one tap in the menu turns off all of the AI's reading tools until a human unlocks it; see below
+- **Library backups** — export, list and restore from the menu; restoring previews the book and comment counts and only overwrites after you confirm; see below
+- **Two-page spread** — Auto | Single | Spread in settings; in landscape or on wide screens two pages sit side by side and turn together. Rotating the screen keeps your place
+- **Night mode** — dark background with its own brightness and font settings, remembered between visits
+- **Reading aids** — a reading ruler that focuses one line at a time (tap or arrow keys), word segmentation, bold content words, enlarged content words with faded function words, and three levels of line and letter spacing; mix them freely, settings are remembered
+- **Paper and fonts** — plain, printed-book paper (paper grain plus the next page faintly showing through; light, medium and dark tones, with three night tones as well, the lighter the warmer) or your own background image (adjustable blur and fade; text color follows the image's brightness, so day/night doesn't apply). Fonts: default, KingHwa OldSong (京華老宋体), or your own font files imported or downloaded from a link (keep several, rename, delete). No font files ship with the repo: KingHwa OldSong downloads about 36 MB from [cntrump/imitation_typeface_fonts](https://github.com/cntrump/imitation_typeface_fonts) the first time you pick it, and like imported fonts it stays only in your own browser
+- **Installable web app** — add it to your phone's home screen and it opens in its own window
+- **Floating TOC** — the table of contents opens in its own window without covering the page
+- **Export** — books with their annotations as epub or markdown
+- **MCP tools** — the AI reads and annotates through the standard MCP protocol, over stdio, SSE or Streamable HTTP
+- **No external services** — SQLite database; runs anywhere Node.js runs
 
 ### Quick Start
 
@@ -248,6 +271,38 @@ npm run mcp:sse   # Starts SSE/HTTP MCP server on port 3001
 - Streamable HTTP endpoint: `http://your-server:3001/mcp`
 
 Works with any MCP-compatible client — not limited to Claude. Three transport modes: stdio, SSE, Streamable HTTP.
+
+### MCP Tools
+
+| Tool | What it does |
+|------|--------------|
+| `list_books` | List every book on the shelf |
+| `read_book` | Read a page (same page numbers as the web reader) |
+| `add_comment` | Comment on a paragraph |
+| `list_comments` | List all comments in a book |
+| `get_toc` | Get the table of contents |
+| `import_book` | Import plain text or an epub |
+| `delete_comment` | Delete a comment |
+| `update_progress` | Update reading progress |
+| `get_reading_stats` | Daily time, streaks, finished books and stats notes |
+| `add_reading_note` | Leave a note on the stats, a given day or a given book |
+
+### Configuration
+
+Environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `COREAD_PORT` | `3000` | Web server port |
+| `COREAD_HOST` | `0.0.0.0` | Web server listen address; use `127.0.0.1` on a public machine |
+| `COREAD_MCP_PORT` | `3001` | MCP SSE/HTTP server port |
+| `COREAD_MCP_HOST` | `127.0.0.1` | MCP SSE/HTTP server listen address |
+| `COREAD_DB` | `./data/coread.db` | Database path |
+| `COREAD_NOTIFY_CMD` | empty (off) | Shell command run on every new comment; see Comment Notifications |
+| `COREAD_NOTIFY_FROM` | `human` | Whose comments trigger it; `*` for everyone |
+| `ROOM_OWNER_KEY` | empty | Key for the reading-room lock; see below |
+| `ROOM_LOCK_PATH` | `./data/reading-room-lock.json` | Lock state file |
+| `COREAD_PYTHON` | `python3` | Python used for shelf thumbnails (needs Pillow); falls back to the original image |
 
 ### Backups
 

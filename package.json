@@ -23,7 +23,7 @@
     "annotations",
     "ai"
   ],
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "allowScripts": {
     "better-sqlite3@12.11.1": true
   },

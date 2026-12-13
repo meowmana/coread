@@ -330,4 +330,6 @@ Toggle "lock" in the web menu and every MCP reading tool returns `door_locked` u
 
 ## License
 
-MIT
+AGPL-3.0。2026-12-14 起的版本按 AGPL-3.0 发布：可以自用、修改、商用，但把改过的版本给别人用（包括做成网站或服务），必须同样公开源码。在这之前发布的版本仍按原来的 MIT 授权，原 MIT 声明见 NOTICE。
+
+AGPL-3.0. Versions from 2026-12-14 on are licensed under AGPL-3.0: you may use, modify and even sell it, but if you distribute a modified version or run it as a service for others, you must publish your source under the same license. Earlier releases remain under the MIT license they were published with; the original MIT notice is kept in NOTICE.

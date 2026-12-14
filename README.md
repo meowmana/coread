@@ -42,6 +42,8 @@ npm start       # 启动服务器
 
 浏览器打开 `http://localhost:3000`。
 
+数据库：Node 22.13 及以上直接用 Node 自带的 `node:sqlite`，可以 `npm install --omit=optional` 跳过原生模块 better-sqlite3 的编译；更旧的 Node 会自动退回 better-sqlite3。想强制用 better-sqlite3，设 `COREAD_SQLITE=better-sqlite3`。
+
 可选：装了 Python 3 和 Pillow（`pip install pillow`），书架封面会自动用缩小图；没装照旧用原图。
 
 > ⚠️ 网页和接口本身没有登录。服务器默认监听所有网卡（`0.0.0.0`），装在公网机器上时，谁拿到地址谁就能读写你的书和批注。建议用 `COREAD_HOST=127.0.0.1` 只监听本机，再放到带认证的反向代理或 Tailscale 这类私网后面。
@@ -239,6 +241,8 @@ npm install
 npm run build
 npm start
 ```
+
+Database: on Node 22.13+ coread uses the built-in `node:sqlite`, so `npm install --omit=optional` skips compiling the native better-sqlite3 module. Older Node falls back to better-sqlite3 automatically; set `COREAD_SQLITE=better-sqlite3` to force it.
 
 The web UI and API have no login, and the server listens on `0.0.0.0` by default. On a public machine, set `COREAD_HOST=127.0.0.1` and put it behind an authenticating reverse proxy or a private network such as Tailscale. The frontend builds for the root path; for a sub-path deploy use `npx vite build --base=/coread/`.
 

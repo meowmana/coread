@@ -3,17 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { createRequire } from 'module';
 import { initDb, getDb } from '../lib/db.mjs';
 
-const Database = createRequire(import.meta.url)('better-sqlite3');
+import { openDatabase } from '../lib/sqlite.mjs';
 
 const UPSERT = "INSERT INTO book_progress (book_id, page, paragraph_offset, updated_at) VALUES (?, ?, ?, datetime('now')) ON CONFLICT(book_id) DO UPDATE SET page = excluded.page, paragraph_offset = excluded.paragraph_offset, updated_at = datetime('now')";
 
 function makeCompositeKeyDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-progress-'));
   const dbPath = path.join(dir, 'coread.db');
-  const db = new Database(dbPath);
+  const db = openDatabase(dbPath);
   // book_progress 的样子照 273e642 建的库
   db.exec(`
     CREATE TABLE book_progress (

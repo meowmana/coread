@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { createRequire } from 'module';
 import { aiReadingSeconds, recomputeAiReadingRows } from '../lib/reading-stats.mjs';
 import { initDb, getDb } from '../lib/db.mjs';
 
-const Database = createRequire(import.meta.url)('better-sqlite3');
+import { openDatabase } from '../lib/sqlite.mjs';
 
 test('AI reading time uses the real gap, capped by the chars estimate', () => {
   assert.equal(aiReadingSeconds(4000, 90), 90);
@@ -34,7 +33,7 @@ test('initDb recomputes old AI rows once', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-aitime-'));
   const dbFile = path.join(dir, 'test.db');
   initDb(dbFile);
-  let db = new Database(dbFile);
+  let db = openDatabase(dbFile);
   db.prepare('DELETE FROM config WHERE key = ?').run('ai_reading_time_real_gap_v1');
   const insert = db.prepare(`INSERT INTO reading_log (reader, session_id, book_id, reading_date, chars, seconds, created_at)
     VALUES (?, 's', 1, '2026-10-03', 40000, 6000, ?)`);
@@ -52,7 +51,7 @@ test('initDb recomputes old AI rows once', () => {
   ]);
   db.close();
 
-  db = new Database(dbFile);
+  db = openDatabase(dbFile);
   db.prepare('UPDATE reading_log SET seconds = 6000 WHERE id = 1').run();
   db.close();
   initDb(dbFile);

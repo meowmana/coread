@@ -29,8 +29,7 @@
   },
   "dependencies": {
     "adm-zip": "^0.5.10",
-    "archiver": "^7.0.0",
-    "better-sqlite3": "^12.11.1"
+    "archiver": "^7.0.0"
   },
   "devDependencies": {
     "@types/react": "^19.2.16",
@@ -40,5 +39,8 @@
     "react-dom": "^19.2.7",
     "typescript": "^6.0.3",
     "vite": "^8.0.16"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^12.11.1"
   }
 }

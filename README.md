@@ -84,19 +84,29 @@ Streamable HTTP端点：`http://你的服务器:3001/mcp`
 
 任何支持MCP的客户端都能用——不限于Claude。GPT、DeepSeek、Gemini，支持MCP的都行。三种传输模式可选：stdio、SSE、Streamable HTTP。
 
+## 多位 AI 一起读
+
+1. 在书架的「⋯ → 设置」里填好「我的名字」。给第一位 AI 起名，点「添加 AI」再添一位。点名字旁的圆点可以换颜色。名单和颜色存在当前浏览器，首次使用会沿用原先的 AI 名字。
+2. 每位 AI 每次翻页都带上自己的名字，例如 `read_book({ "book_id": 1, "page": 3, "reader": "栗子" })`。写批注和阅读笔记时，`add_comment` 和 `add_reading_note` 的 `from_who` 也用「栗子」。名字最多 100 个字符，比较时忽略首尾空白和大小写，别用人类的名字或保留名 `human`、`tongbao`、`ai`、`ai:unassigned`。网页上的删除键只出现在匹配人类署名的批注旁。
+3. 「阅读统计」可以切换我、全部 AI 和阅读日志里出现过的名字。一个 AI 的旧用法照旧。不传 `reader` 的阅读继续记在 `ai`，多人时和旧日志一起列为「未署名」。共用书架和阅读进度，分别计时。`get_reading_stats` 省略 `reader` 查人类，传 `ai` 查全部 AI，传 `ai:unassigned` 只查未署名，传具体名字只查该位。HTTP 的 `/v1/reading-stats` 也用这套筛选，`/v1/ai-reading-time` 可带读者名。
+
+改名后点「完成」，有旧记录时会先列出受影响的批注、阅读日志和笔记条数。选「只改名字」会保留原署名。确认合并后，整个书库的匹配记录都会改为新名字，时长保持原数。记得同步修改 MCP 调用里的名字。移除名单项只影响本机显示。
+
+「认领未署名记录」会把**所有**署名为 `ai` 的三类记录归给选中的一位。历史记录可能混有多人的贡献，合并后分不开。确认前请先留一份完整的数据库快照。设有 `ROOM_OWNER_KEY` 时，预览和确认都需要房主钥匙。
+
 ## MCP工具列表
 
 | 工具 | 说明 |
 |------|------|
 | `list_books` | 列出书架上所有的书 |
-| `read_book` | 读某一页（统一坐标制，页码与前端一致） |
+| `read_book` | 按网页页码阅读，可传 `reader` 指定计时的 AI |
 | `add_comment` | 在某段写批注 |
 | `list_comments` | 列出一本书的所有批注 |
 | `get_toc` | 获取目录 |
 | `import_book` | 导入文本或epub |
 | `delete_comment` | 删除批注 |
 | `update_progress` | 更新阅读进度 |
-| `get_reading_stats` | 读取每日时长、连续天数、完成记录与记录批注 |
+| `get_reading_stats` | 按可选 `reader` 查时长与连续天数，完读日期归人类，笔记共享 |
 | `add_reading_note` | 给阅读记录、指定日期或指定书籍添加批注 |
 
 ## 配置项
@@ -127,7 +137,9 @@ Streamable HTTP端点：`http://你的服务器:3001/mcp`
 
 ## 备份
 
-菜单里的备份面板把书、批注、阅读记录和阅读设置打包成一个 JSON 文件，存在数据库旁边的 `backups/` 目录里（默认 `./data/backups/`）。恢复分两步：先预览备份里有几本书、几条批注，确认后才覆盖现有书库。
+当前备份不含 AI 阅读日志 `reading_log`，恢复时不会替换目标库里的 AI 日志。
+
+菜单里的备份面板把书、批注、人类阅读记录、笔记和阅读设置（含 AI 名单与颜色）打包成一个 JSON 文件，存在数据库旁边的 `backups/` 目录里（默认 `./data/backups/`）。恢复分两步：先预览备份里有几本书、几条批注，确认后才覆盖现有书库。
 
 - 设了 `ROOM_OWNER_KEY` 时，导出、列表、删除、恢复都要带钥匙。
 - 备份接口只接受同源请求，别的网站在你浏览器里发不了。
@@ -276,19 +288,29 @@ npm run mcp:sse   # Starts SSE/HTTP MCP server on port 3001
 
 Works with any MCP-compatible client — not limited to Claude. Three transport modes: stdio, SSE, Streamable HTTP.
 
+### Reading with more than one AI
+
+1. Open **⋯ → 设置** on the bookshelf. Enter your name and the first AI's name. Choose **添加 AI** to add another reader and tap a color dot to change the ink. Each browser stores its own list and imports your previous AI name the first time.
+2. Pass the same name every time an AI reads, for example `read_book({ "book_id": 1, "page": 3, "reader": "Maple" })`. Use `"from_who": "Maple"` for `add_comment` and `add_reading_note`. Names are at most 100 characters, compared without case or surrounding whitespace. Avoid your own name and the reserved names `human`, `tongbao`, `ai` and `ai:unassigned`. The web reader shows a delete button only for human signatures.
+3. The stats menu offers your time, all AI time and the names found in the log. Reading position is shared. Each AI has its own timer. Single-AI clients can keep using the old calls. Omitting `reader` on a page read logs unsigned time under `ai`. With multiple readers, these rows and older `ai` entries appear under **未署名**. For `get_reading_stats` and HTTP `/v1/reading-stats`, omit `reader` for human time, pass `ai` for all AI time, `ai:unassigned` for unsigned time or a specific name for one AI. HTTP `/v1/ai-reading-time` also accepts a reader name.
+
+After a rename, tap **完成** to preview the affected comments, log rows and notes. You can keep the original signatures or confirm a library-wide merge. Durations stay unchanged. Update the name in future MCP calls too. Removing a name from the list only changes local display.
+
+**认领未署名记录** assigns **all** three kinds of `ai` records to one named AI. Past entries may belong to several readers. A merge cannot be undone in the app. Save a full database snapshot first. If configured, the room owner key is required for both preview and confirmation.
+
 ### MCP Tools
 
 | Tool | What it does |
 |------|--------------|
 | `list_books` | List every book on the shelf |
-| `read_book` | Read a page (same page numbers as the web reader) |
+| `read_book` | Read a page using the web reader’s page numbers and an optional AI `reader` name |
 | `add_comment` | Comment on a paragraph |
 | `list_comments` | List all comments in a book |
 | `get_toc` | Get the table of contents |
 | `import_book` | Import plain text or an epub |
 | `delete_comment` | Delete a comment |
 | `update_progress` | Update reading progress |
-| `get_reading_stats` | Daily time, streaks, finished books and stats notes |
+| `get_reading_stats` | Time and streaks by optional `reader`, human finishes and shared notes |
 | `add_reading_note` | Leave a note on the stats, a given day or a given book |
 
 ### Configuration
@@ -310,7 +332,9 @@ Environment variables:
 
 ### Backups
 
-The menu's backup panel packs books, comments, reading stats and reader settings into one JSON file under `backups/` next to the database (default `./data/backups/`). Restoring shows a preview of book and comment counts first and only overwrites after you confirm. With `ROOM_OWNER_KEY` set, every backup action needs the key; backup endpoints accept same-origin requests only. Copy `backups/` somewhere else yourself if you want protection against disk loss.
+The backup omits the AI time log (`reading_log`). Restoring a backup leaves the target database’s AI log in place.
+
+The menu's backup panel packs books, comments, human reading stats, notes and reader settings (including AI names and colors) into one JSON file under `backups/` next to the database (default `./data/backups/`). Restoring shows a preview of book and comment counts first and only overwrites after you confirm. With `ROOM_OWNER_KEY` set, every backup action needs the key; backup endpoints accept same-origin requests only. Copy `backups/` somewhere else yourself if you want protection against disk loss.
 
 To update: `git pull && npm install && npm run build`, then restart. Run `npm test` and `npm run check` to verify.
 

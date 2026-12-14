@@ -1,6 +1,9 @@
 
 import React, { useState, useEffect, useCallback, useRef, startTransition, useLayoutEffect, useMemo } from 'react';
 import { api, BASE, ROOM_OWNER_KEY } from './api';
+import ReaderSettings from './ReaderSettings';
+import { readProfiles, resolveAuthor, storeProfiles } from './readerProfiles.mjs';
+import { AI_LIST_KEY, readerKey, UNASSIGNED } from '../lib/reader-names.mjs';
 import { useReadingClock, flushReading } from './useReadingClock';
 import ReadingJournal, { duration } from './ReadingJournal';
 // BackupControls removed — inline backup controls from home version
@@ -80,13 +83,7 @@ function themeColors(h: number, s: number, l: number) {
     const grad1 = `hsl(${h}, ${Math.max(s - 5, 0)}%, 94%)`;
     const grad2 = `hsl(${(h + 20) % 360}, ${Math.max(s - 8, 0)}%, 92%)`;
     const grad3 = `hsl(${(h + 40) % 360}, ${Math.max(s - 12, 0)}%, 95%)`;
-    const shenColor = `hsl(${h}, ${Math.min(s + 5, 60)}%, ${Math.max(l - 5, 35)}%)`;
-    const shenBg = `hsl(${h}, ${Math.min(s + 5, 60)}%, 93%)`;
-    const tongColor = `hsl(${(h + 150) % 360}, 45%, 55%)`;
-    const tongBg = `hsl(${(h + 150) % 360}, 35%, 93%)`;
-    const shenHL = `hsla(${h}, ${Math.min(s + 10, 55)}%, 82%, 0.5)`;
-    const tongHL = `hsla(340, 50%, 82%, 0.5)`;
-    return { primary, primaryLight, primaryBg, primaryBorder, primaryDark, warmAccent, warmBg, grad1, grad2, grad3, shenColor, shenBg, tongColor, tongBg, shenHL, tongHL };
+    return { primary, primaryLight, primaryBg, primaryBorder, primaryDark, warmAccent, warmBg, grad1, grad2, grad3 };
 }
 
 interface Book {
@@ -642,8 +639,17 @@ const StudyApp: React.FC = () => {
     const batchFileRef = useRef<HTMLInputElement>(null);
     const [showBar, setShowBar] = useState(false);
     const [fabVisible, setFabVisible] = useState(false);
-    const [humanName, setHumanName] = useState(() => localStorage.getItem('coread-human-name') || 'human');
-    const [aiName, setAiName] = useState(() => localStorage.getItem('coread-ai-name') || 'AI');
+    const [profiles, setProfiles] = useState(() => readProfiles(localStorage));
+    const { human: humanName, list: aiList } = profiles;
+    const aiName = aiList[0].name;
+    const multi = aiList.length > 1;
+    useEffect(() => {
+        const refresh = (e: StorageEvent) => {
+            if (e.key === AI_LIST_KEY || e.key === 'coread-human-name') setProfiles(readProfiles(localStorage));
+        };
+        window.addEventListener('storage', refresh);
+        return () => window.removeEventListener('storage', refresh);
+    }, []);
     const [showSettings, setShowSettings] = useState(false);
     const [showMenu, setShowMenu] = useState(false);
     const [menuPhase, setMenuPhase] = useState<'closed' | 'anim' | 'open' | 'closing'>('closed');
@@ -670,7 +676,8 @@ const StudyApp: React.FC = () => {
     const [lockPhase, setLockPhase] = useState<'closed' | 'open' | 'closing'>('closed');
     const [lockIntent, setLockIntent] = useState(true);
     const [statsCaption, setStatsCaption] = useState(false);
-    const [statsReader, setStatsReader] = useState<'tongbao' | 'ai'>('tongbao');
+    const [statsReader, setStatsReader] = useState('tongbao');
+    const statsRequest = useRef(0);
     const [readerFontSize, setReaderFontSize] = useState(() => parseInt(localStorage.getItem('coread-font-size') || '14', 10));
     const [showFontPanel, setShowFontPanel] = useState(false);
     const [readerBrightness, setReaderBrightness] = useState(() => parseInt(localStorage.getItem('coread-brightness') || '100', 10));
@@ -863,11 +870,21 @@ const StudyApp: React.FC = () => {
     };
     const openReaderMenu = () => { setReaderMenuPhase('anim'); setTimeout(() => setReaderMenuPhase(p => p === 'anim' ? 'open' : p), 330); };
     const closeReaderMenu = () => { setReaderMenuPhase('closing'); setTimeout(() => setReaderMenuPhase(p => p === 'closing' ? 'closed' : p), 180); };
-    const displayName = (from: string) => {
-        const lower = from.toLowerCase();
-        if (lower === 'human' || lower === humanName.toLowerCase()) return humanName;
-        if (lower === 'ai' || lower === aiName.toLowerCase()) return aiName;
-        return from;
+    const author = useCallback((from?: string) => resolveAuthor(from, humanName, aiList, readerNightMode), [humanName, aiList, readerNightMode]);
+    const displayName = (from?: string) => author(from).name;
+    const saveProfiles = async (human: string, list: { name: string; color: number }[], merged: number) => {
+        let saved = true;
+        try { storeProfiles(localStorage, human, list); }
+        catch { saved = false; }
+        setProfiles({ human, list });
+        if (merged) {
+            await Promise.all(books.map(book => idbDelParas(`comments-v1-${book.id}`)));
+            setNewReplies([]);
+        }
+        const message = merged ? `已合并 ${merged} 条记录` : '';
+        if (!saved) toast(`${message} 名单仅本次生效，请检查浏览器存储空间`);
+        else if (merged) toast(message);
+        setShowSettings(false);
     };
     const barTimer = useRef<any>(null);
     const touchStart = useRef<{ x: number; y: number; t: number } | null>(null);
@@ -1050,21 +1067,24 @@ const StudyApp: React.FC = () => {
         mode === 'reading' && !readingLoading && allParas.length > 0 && !showSettings && statsPhase === 'closed');
 
 
-    const lastCommentIds = useRef('');
     useEffect(() => {
         if (mode !== 'reading' || !activeBook) return;
+        let lastSignatures = '';
+        let cancelled = false;
         const interval = setInterval(async () => {
             try {
                 const d = await api.fetchBookDetail(activeBook.id, page);
-                if (d.comments) {
-                    const newIds = d.comments.map((c: any) => c.id).join(',');
-                    if (newIds !== lastCommentIds.current) {
-                        lastCommentIds.current = newIds;
+                if (!cancelled && d.comments) {
+                    const signatures = JSON.stringify(d.comments.map((c: Comment) => [c.id, c.from_who]));
+                    if (signatures !== lastSignatures) {
+                        lastSignatures = signatures;
                         startTransition(() => {
                             const mergeComments = (prev: Comment[]) => {
                                 const merged = new Map(prev.map(c => [c.id, c]));
+                                // Only locally generated timestamp IDs can be optimistic duplicates.
+                                const pending = prev.filter(c => c.id >= 1e12);
                                 d.comments.forEach((cmt: Comment) => {
-                                    const tempDup = Array.from(merged.values()).find(c => c.id !== cmt.id && c.content === cmt.content && c.from_who === cmt.from_who && c.paragraph_idx === cmt.paragraph_idx && c.reply_to === cmt.reply_to && Math.abs(new Date(c.created_at).getTime() - new Date(cmt.created_at).getTime()) < 10000);
+                                    const tempDup = pending.find(c => c.id !== cmt.id && c.content === cmt.content && c.from_who === cmt.from_who && c.paragraph_idx === cmt.paragraph_idx && c.reply_to === cmt.reply_to && Math.abs(new Date(c.created_at).getTime() - new Date(cmt.created_at).getTime()) < 10000);
                                     if (tempDup) merged.delete(tempDup.id);
                                     merged.set(cmt.id, cmt);
                                 });
@@ -1073,12 +1093,15 @@ const StudyApp: React.FC = () => {
                             const bookId = activeBook.id;
                             setAllComments(prev => { const u = mergeComments(prev); cacheComments(bookId, u); return u; });
                             setComments(mergeComments);
+                            const latest = new Map<number, Comment>(d.comments.map((c: Comment) => [c.id, c]));
+                            setActiveComments(prev => prev.map(c => latest.get(c.id) || c));
+                            setReplyingTo(prev => prev ? latest.get(prev.id) || prev : null);
                         });
                     }
                 }
             } catch {}
         }, 3000);
-        return () => clearInterval(interval);
+        return () => { cancelled = true; clearInterval(interval); };
     }, [mode, activeBook?.id, page]);
 
     // Poll for new replies from the AI
@@ -1087,10 +1110,10 @@ const StudyApp: React.FC = () => {
         const check = async () => {
             try {
                 const lastSeen = parseInt(localStorage.getItem(`book-${activeBook.id}-last-seen`) || '0');
-                const r = await fetch(`${BASE}/v1/books/${activeBook.id}/new-replies?since=${lastSeen}`);
+                const r = await fetch(`${BASE}/v1/books/${activeBook.id}/new-replies?since=${lastSeen}`, { headers: { 'x-owner-key': ROOM_OWNER_KEY } });
                 if (r.ok) {
                     const d = await r.json();
-                    const aiOnly = (d.replies || []).filter((r: any) => r.from_who.toLowerCase() !== humanName.toLowerCase());
+                    const aiOnly = (d.replies || []).filter((r: any) => !author(r.from_who).canDelete);
                     setNewReplies(aiOnly.length ? aiOnly : []);
                 }
             } catch {}
@@ -1098,7 +1121,7 @@ const StudyApp: React.FC = () => {
         check();
         const interval = setInterval(check, 5000);
         return () => clearInterval(interval);
-    }, [mode, activeBook?.id]);
+    }, [mode, activeBook?.id, author]);
 
     const dismissReplies = () => {
         if (activeBook && newReplies.length) {
@@ -1184,7 +1207,7 @@ const StudyApp: React.FC = () => {
             sel_start_idx: targetOffset,
             sel_end_idx: notice.parent_sel_end_idx ?? notice.sel_end_idx ?? null,
             selected_text: notice.parent_selected_text ?? notice.selected_text ?? null,
-            from_who: notice.from_who || 'ai',
+            from_who: notice.from_who || '',
             content: notice.content,
             created_at: notice.created_at || new Date().toISOString(),
             reply_to: replyTo,
@@ -1273,7 +1296,7 @@ const StudyApp: React.FC = () => {
         setBackupBusy(true);
         try {
             const settings: Record<string, string> = {};
-            for (const key of ['coread-human-name', 'coread-ai-name', 'coread-font-size', 'coread-brightness', 'coread-night-mode']) {
+            for (const key of ['coread-human-name', 'coread-ai-name', AI_LIST_KEY, 'coread-font-size', 'coread-brightness', 'coread-night-mode']) {
                 const value = localStorage.getItem(key);
                 if (value) settings[key] = value;
             }
@@ -1305,8 +1328,17 @@ const StudyApp: React.FC = () => {
         setBackupBusy(true);
         try {
             const d = await api.backupRestore(token);
+            if (d.generation) localStorage.setItem('coread-library-generation', d.generation);
+            if (d.settings?.[AI_LIST_KEY] || d.settings?.['coread-ai-name']) {
+                for (const key of [AI_LIST_KEY, 'coread-ai-name', 'coread-human-name']) {
+                    if (d.settings[key] != null) localStorage.setItem(key, d.settings[key]);
+                    else localStorage.removeItem(key);
+                }
+                setProfiles(readProfiles(localStorage));
+            }
             try { for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k && (k.startsWith('pagebreaks-') || k.startsWith('coread-front-progress-'))) localStorage.removeItem(k); } } catch {}
-            try { indexedDB.deleteDatabase('study-reader-cache'); } catch {}
+            // Restored books may reuse IDs with different authors and text.
+            localStorage.setItem('coread-cache-generation', d.generation || String(Date.now()));
             toast(`恢复完成：${d.counts.books} 本书回来了`);
             loadBooks();
         } catch (e: any) { toast(e.message || '恢复失败'); }
@@ -1321,24 +1353,44 @@ const StudyApp: React.FC = () => {
         catch { toast('备份文件读不出来，是有效的备份 JSON 吗？'); }
     };
 
-    const loadReadingStats = (reader: 'tongbao' | 'ai') => {
+    const loadReadingStats = async (reader: string, scope = statsScope) => {
+        const request = ++statsRequest.current;
         setStatsReader(reader);
         setReadingStatsLoading(true);
-        fetch(`${BASE}/v1/reading-stats?today=${localDay(Date.now())}&reader=${reader}`, { headers: { 'x-owner-key': ROOM_OWNER_KEY } })
-            .then(r => r.json()).then(d => { setReadingStats(d); setReadingStatsLoading(false); })
-            .catch(() => setReadingStatsLoading(false));
+        try {
+            const data = await api.fetchReadingStats(localDateString(), reader, scope === 'book' ? activeBook?.id : undefined);
+            if (request === statsRequest.current) setReadingStats(data);
+        } catch (e: any) {
+            if (request === statsRequest.current) {
+                setReadingStats(null);
+                toast(`阅读记录加载失败 · ${e.message}`);
+            }
+        } finally {
+            if (request === statsRequest.current) setReadingStatsLoading(false);
+        }
     };
-
     const openStatsDrawer = async (scope: 'global' | 'book') => {
-        setReadingStatsLoading(true);
-        try { await flushReading(); setReadingStats(await api.fetchReadingStats(localDateString())); }
-        catch (e: any) { toast(`阅读记录加载失败: ${e.message}`); }
-        setReadingStatsLoading(false);
-        if (statsView === 'mizunashi') { setShowJournal(true); return; }
+        try { await flushReading(); }
+        catch (e: any) { toast(e.message); }
         setStatsScope(scope);
+        await loadReadingStats('tongbao', scope);
+        if (statsView === 'mizunashi') { setShowJournal(true); return; }
         setStatsPhase('open');
         setStatsOpenSeq(s => s + 1);
     };
+    const loggedReaders: string[] = readingStats?.readers || [];
+    const namedReaders = loggedReaders.filter(name => readerKey(name) !== 'ai');
+    const showPicker = multi || namedReaders.some(name => readerKey(name) !== readerKey(aiName));
+    const readerPicker = showPicker && (
+        <select aria-label="统计读者" value={statsReader} onChange={e => loadReadingStats(e.target.value)}
+            style={{ fontFamily: 'inherit', fontSize: 14, fontWeight: 600, border: 0, borderRadius: 9, padding: '6px 10px',
+                maxWidth: '100%', background: readerNightMode ? '#38343e' : '#edeae6', color: readerNightMode ? '#faf8f5' : INK }}>
+            <option value="tongbao">我</option>
+            <option value="ai">全部 AI</option>
+            {namedReaders.map(name => <option key={name} value={name}>{aiList.find(r => readerKey(r.name) === readerKey(name))?.name || name}</option>)}
+            {loggedReaders.includes('ai') && <option value={UNASSIGNED}>未署名</option>}
+        </select>
+    );
     const closeStatsDrawer = () => { setStatsPhase('closing'); setTimeout(() => setStatsPhase(p => p === 'closing' ? 'closed' : p), 240); };
 
     const openRequest = useRef(0);
@@ -1369,7 +1421,11 @@ const StudyApp: React.FC = () => {
                         setAllParas(parsed.paragraphs);
                         const cachedComments = await idbGetParas(commentCacheKey);
                         if (requestId !== openRequest.current) return;
-                        const comments = cachedComments ? JSON.parse(cachedComments) : [];
+                        // A merge invalidates signatures, but the cached book text is still good.
+                        const comments = cachedComments ? JSON.parse(cachedComments) :
+                            (await api.fetchBookDetail(book.id).catch(() => null))?.comments || [];
+                        if (requestId !== openRequest.current) return;
+                        if (!cachedComments && comments.length) cacheComments(book.id, comments);
                         setAllComments(comments);
                         setComments(comments);
                         savedParaIdxRef.current = book.current_paragraph_idx ?? 0;
@@ -2129,6 +2185,7 @@ const StudyApp: React.FC = () => {
     };
 
     const handleDeleteComment = async (cmt: Comment) => {
+        if (!author(cmt.from_who).canDelete) return;
         try {
             await api.deleteBookComment(cmt.id);
             setComments(prev => prev.filter(x => x.id !== cmt.id));
@@ -2288,11 +2345,9 @@ const StudyApp: React.FC = () => {
     };
 
     const highlightSpan = (key: string, h: Comment, paraIdx: number, positioned: Comment[], textLen: number, hStart: number, hEnd: number, showDot: boolean, children: React.ReactNode) => {
-        const isShen = h.from_who.toLowerCase() === 'ai' || h.from_who.toLowerCase() === aiName.toLowerCase();
-        const hlBg = isShen ? c.shenHL : c.tongHL;
-        const dotColor = isShen ? c.shenColor : c.tongColor;
+        const { highlight: hlBg, color: dotColor, name } = author(h.from_who);
         return (
-            <span key={key}
+            <span key={key} title={name}
                 onClick={(e) => {
                     if (window.getSelection()?.toString().trim()) return;
                     e.stopPropagation();
@@ -2479,10 +2534,9 @@ const StudyApp: React.FC = () => {
                                             {blockComments.length > 0 && (
                                                 <div style={{ position: 'absolute', left: -16, top: (readerFontSize * assistSpacing(1.85, 0.3, readerFontSize, assistSpacingLv).lineHeight - 8) / 2, display: 'flex', flexDirection: 'column', gap: 4 }}>
                                                     {blockComments.map(cmt => {
-                                                        const isShen = cmt.from_who.toLowerCase() === 'ai' || cmt.from_who.toLowerCase() === aiName.toLowerCase();
-                                                        const color = isShen ? c.shenColor : c.tongColor;
+                                                        const { color, name } = author(cmt.from_who);
                                                         return (
-                                                            <span key={cmt.id} onClick={(e) => { e.stopPropagation(); const allR: Comment[] = []; const findR = (ids: number[]) => { const f = comments.filter(r => r.reply_to && ids.includes(r.reply_to)); if (f.length) { allR.push(...f); findR(f.map(x => x.id)); } }; findR([cmt.id]); setActiveComments(prev => prev.length > 0 && prev[0]?.id === cmt.id ? [] : [cmt, ...allR]); }}
+                                                            <span key={cmt.id} title={name} onClick={(e) => { e.stopPropagation(); const allR: Comment[] = []; const findR = (ids: number[]) => { const f = comments.filter(r => r.reply_to && ids.includes(r.reply_to)); if (f.length) { allR.push(...f); findR(f.map(x => x.id)); } }; findR([cmt.id]); setActiveComments(prev => prev.length > 0 && prev[0]?.id === cmt.id ? [] : [cmt, ...allR]); }}
                                                                 style={{ width: 8, height: 8, borderRadius: '50%', background: color, cursor: 'pointer', display: 'inline-block', opacity: 0.7 }} />
                                                         );
                                                     })}
@@ -2500,10 +2554,10 @@ const StudyApp: React.FC = () => {
                 <div aria-hidden style={{ position: 'absolute', inset: 0, zIndex: -1, pointerEvents: 'none', background: PLAIN_BG(readerNightMode), opacity: bgVeil / 100 }} />
             </>}
             <style>{`${STUDY_THEME_CSS}\n${COREAD_POP_CSS}\n@keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.05); } }`}</style>
-            {mode !== 'reading' && <>
+            {mode !== 'reading' && <div aria-hidden style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' }}>
                 <div style={{ position: 'absolute', top: -70, right: -40, width: 210, height: 210, borderRadius: '50%', background: 'radial-gradient(circle, rgba(240,234,224,0.35), transparent 68%)', pointerEvents: 'none', filter: 'blur(12px)', opacity: 0.7 }} />
                 <div style={{ position: 'absolute', bottom: 70, left: -70, width: 200, height: 200, borderRadius: '50%', background: 'radial-gradient(circle, rgba(245,241,238,0.4), transparent 68%)', pointerEvents: 'none', filter: 'blur(12px)', opacity: 0.65 }} />
-            </>}
+            </div>}
 
             {/* 阅读钟计时已移到顶栏书名下方 */}
             {/* Header — shelf always shows; reading mode header slides with toolbar */}
@@ -2525,7 +2579,7 @@ const StudyApp: React.FC = () => {
                             <span style={{ fontSize: 12, color: INK2, fontWeight: 600 }}>取消</span>
                         </button>
                     ) : (
-                        <button onClick={() => setShowMenu(true)}
+                        <button aria-label="书架菜单" onClick={() => setShowMenu(true)}
                             className={menuPhase === 'anim' ? 'cr-dots-out' : menuPhase === 'closing' ? 'cr-dots-in' : ''}
                             style={{ ...glassBtn, visibility: menuPhase === 'open' ? 'hidden' : undefined }}>
                             <svg width="17" height="17" viewBox="0 0 17 17" fill="currentColor"><circle cx="3.5" cy="8.5" r="1.5"/><circle cx="8.5" cy="8.5" r="1.5"/><circle cx="13.5" cy="8.5" r="1.5"/></svg>
@@ -2550,7 +2604,7 @@ const StudyApp: React.FC = () => {
                         </div>
                     </div>
                     {/* 合上回书架 ×：常显在阅读页右上角 */}
-                    <button onClick={backToShelf} style={{
+                    <button aria-label="返回书架" onClick={backToShelf} style={{
                         position: 'absolute', top: 'calc(8px + env(safe-area-inset-top))', right: 12, zIndex: 15,
                         width: 28, height: 28, borderRadius: '50%', border: 'none', cursor: 'pointer',
                         background: readerNightMode ? 'rgba(255,255,255,0.10)' : 'rgba(60,55,45,0.08)',
@@ -2604,7 +2658,7 @@ const StudyApp: React.FC = () => {
                     <>
                         {doorLocked && (
                             <div style={{ margin: '0 20px 8px', padding: '8px 14px', borderRadius: 12, background: '#fff7ed', border: '1px solid #fed7aa', fontSize: 12, color: '#c2410c', textAlign: 'center', flexShrink: 0 }}>
-                                🔒 共读室已关门 — {aiName}进不来，去 ⋯ 菜单开门
+                                🔒 共读室已关门 — {multi ? 'AI 暂时无法读书' : `${aiName}进不来`}，去 ⋯ 菜单开门
                             </div>
                         )}
                         {books.length === 0 ? (
@@ -2807,7 +2861,7 @@ const StudyApp: React.FC = () => {
                     boxShadow: readerNightMode ? '0 -4px 32px rgba(0,0,0,0.25)' : '0 -4px 32px rgba(0,0,0,0.08)',
                     zIndex: 20, maxHeight: '50vh', overflow: 'auto',
                 }} className="no-scrollbar cr-rise-in">
-                    <button onClick={() => setActiveComments([])} style={{ position: 'absolute', top: 10, right: 14, background: 'none', border: 'none', fontSize: 18, color: readerNightMode ? '#666' : '#ccc', cursor: 'pointer', lineHeight: 1, zIndex: 1 }}>×</button>
+                    <button aria-label="关闭批注" onClick={() => setActiveComments([])} style={{ position: 'absolute', top: 10, right: 14, background: 'none', border: 'none', fontSize: 18, color: readerNightMode ? '#666' : '#ccc', cursor: 'pointer', lineHeight: 1, zIndex: 1 }}>×</button>
                     {(() => {
                         const topLevel = activeComments.filter(ac => !ac.reply_to);
                         const replies = activeComments.filter(ac => ac.reply_to);
@@ -2815,11 +2869,11 @@ const StudyApp: React.FC = () => {
                         const subColor = readerNightMode ? '#888' : '#999';
                         const dividerColor = readerNightMode ? 'rgba(255,255,255,.08)' : 'rgba(60,55,45,.08)';
                         const renderComment = (ac: Comment, indent: boolean) => {
-                            const isShen = ac.from_who.toLowerCase() === 'ai' || ac.from_who.toLowerCase() === aiName.toLowerCase();
+                            const writer = author(ac.from_who);
                             return (
                                 <div key={ac.id} style={{ marginLeft: indent ? 28 : 0, marginBottom: 12, paddingBottom: 12, borderBottom: indent ? 'none' : `1px solid ${dividerColor}` }}>
                                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-                                        <span style={{ fontSize: 12, fontWeight: 600, color: inkColor }}>{displayName(ac.from_who)}</span>
+                                        <span style={{ fontSize: 12, fontWeight: 600, color: writer.color }}>{writer.name}</span>
                                         <span style={{ fontSize: 10, color: subColor }}>{ac.created_at?.slice(0, 16).replace('T', ' ')}</span>
                                     </div>
                                     {ac.selected_text && (
@@ -2830,7 +2884,7 @@ const StudyApp: React.FC = () => {
                                     <div style={{ fontSize: 14, color: readerNightMode ? '#ddd' : 'hsl(40,8%,22%)', lineHeight: 1.7, marginBottom: 8 }}>{ac.content}</div>
                                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                                         <button onClick={() => { replyPageRef.current = page; setReplyingTo(ac); setCommentingIdx(ac.paragraph_idx); setCommentText(''); }} style={{ background: 'none', border: `1px solid ${dividerColor}`, borderRadius: 10, padding: '4px 14px', fontSize: 11, color: inkColor, cursor: 'pointer' }}>回复</button>
-                                        {!isShen && (
+                                        {writer.canDelete && (
                                             <button onClick={() => handleDeleteComment(ac)} style={{ background: 'none', border: `1px solid ${readerNightMode ? 'rgba(255,100,100,.2)' : 'rgba(200,100,100,.2)'}`, borderRadius: 10, padding: '4px 14px', fontSize: 11, color: readerNightMode ? '#c88' : '#d88', cursor: 'pointer' }}>删除</button>
                                         )}
                                     </div>
@@ -2847,7 +2901,7 @@ const StudyApp: React.FC = () => {
                     })()}
                     {replyingTo && (
                         <div style={{ marginTop: 8, padding: '10px 12px', background: readerNightMode ? 'rgba(255,255,255,.06)' : 'rgba(60,55,45,.04)', borderRadius: 14, border: `1px solid ${readerNightMode ? 'rgba(255,255,255,.08)' : 'rgba(60,55,45,.08)'}` }}>
-                            <div style={{ fontSize: 11, color: readerNightMode ? '#888' : '#999', marginBottom: 6 }}>回复 {displayName(replyingTo.from_who)}：{replyingTo.content.slice(0, 30)}{replyingTo.content.length > 30 ? '…' : ''}</div>
+                            <div style={{ fontSize: 11, color: readerNightMode ? '#888' : '#999', marginBottom: 6 }}>回复 <span style={{ color: author(replyingTo.from_who).color }}>{displayName(replyingTo.from_who)}</span>：{replyingTo.content.slice(0, 30)}{replyingTo.content.length > 30 ? '…' : ''}</div>
                             <div style={{ display: 'flex', gap: 8 }}>
                                 <input value={commentText} onChange={e => setCommentText(e.target.value)} placeholder="写回复…" style={{ flex: 1, border: `1px solid ${readerNightMode ? 'rgba(255,255,255,.1)' : 'rgba(60,55,45,.1)'}`, borderRadius: 10, padding: '6px 12px', fontSize: 13, outline: 'none', background: readerNightMode ? 'rgba(255,255,255,.08)' : 'rgba(255,255,255,.6)', color: readerNightMode ? '#ddd' : '#333' }} onKeyDown={e => e.key === 'Enter' && handleAddComment()} />
                                 <button onClick={handleAddComment} style={{ background: readerNightMode ? '#ebe8e1' : INK, color: readerNightMode ? '#222' : '#fff', border: 'none', borderRadius: 10, padding: '6px 14px', fontSize: 12, cursor: 'pointer' }}>发送</button>
@@ -2916,10 +2970,10 @@ const StudyApp: React.FC = () => {
                             <div key={r.id} onClick={() => openReplyNotice(r)} style={{ marginBottom: 14, paddingBottom: 12, borderBottom: `1px solid ${readerNightMode ? 'rgba(255,255,255,0.07)' : 'rgba(60,55,45,0.08)'}`, cursor: 'pointer' }}>
                                 {r.parent_content && (
                                     <div style={{ fontSize: 11, color: readerNightMode ? '#888' : INK2, marginBottom: 6, padding: '4px 10px', background: readerNightMode ? 'rgba(255,255,255,0.05)' : 'rgba(60,55,45,0.05)', borderRadius: 8, borderLeft: `2px solid ${readerNightMode ? 'rgba(255,255,255,0.18)' : 'rgba(60,55,45,0.20)'}` }}>
-                                        {r.parent_from}: {r.parent_content.length > 40 ? r.parent_content.slice(0, 40) + '...' : r.parent_content}
+                                        <span style={{ color: author(r.parent_from).color }}>{displayName(r.parent_from)}</span> · {r.parent_content.length > 40 ? r.parent_content.slice(0, 40) + '...' : r.parent_content}
                                     </div>
                                 )}
-                                <div style={{ fontSize: 12, fontWeight: 600, color: readerNightMode ? '#ddd' : INK, marginBottom: 3 }}>{displayName(r.from_who || 'AI')} · 批注</div>
+                                <div style={{ fontSize: 12, fontWeight: 600, color: author(r.from_who).color, marginBottom: 3 }}>{displayName(r.from_who)} · 批注</div>
                                 <div style={{ fontSize: 13, color: readerNightMode ? '#ccc' : 'hsl(40,6%,30%)', lineHeight: 1.6 }}>{r.content}</div>
                                 <div style={{ fontSize: 10, color: readerNightMode ? '#777' : '#aaa', marginTop: 4 }}>{(() => { const pg = findPageForParaIdx(r.paragraph_idx, totalPages, r.sel_start_idx ?? 0); return pg >= 0 ? `p${pg + 1}` : ''; })()} · 点开定位到原文</div>
                             </div>
@@ -2941,7 +2995,7 @@ const StudyApp: React.FC = () => {
                     </div>
 
                     {/* ≡ floating button */}
-                    <button onClick={(e) => { e.stopPropagation(); openReaderMenu(); }} style={{
+                    <button aria-label="阅读菜单" onClick={(e) => { e.stopPropagation(); openReaderMenu(); }} style={{
                         position: 'absolute', right: 16, bottom: 30, width: 44, height: 44, borderRadius: '50%', zIndex: 18,
                         background: readerNightMode ? 'rgba(40,40,40,0.55)' : 'rgba(255,255,255,0.5)',
                         backdropFilter: 'blur(22px) saturate(1.8)', WebkitBackdropFilter: 'blur(22px) saturate(1.8)' as any,
@@ -3374,7 +3428,7 @@ const StudyApp: React.FC = () => {
                     const a0 = -90 + (startMin / 60) * 15;
                     const sw = Math.max(2.5, Math.min(90, mins * 0.25));
                     const r1 = Math.min(134, 34 + Math.sqrt(mins) * 12);
-                    return { a0, sw, r1, key: `${s.reading_date}-${s.session_id || i}`, today: s.reading_date === todayKey, op: 0.12 + rnd(i, 6) * 0.13, fill: wedgeFill };
+                    return { a0, sw, r1, key: JSON.stringify([s.reader, s.book_id, s.reading_date, s.session_id || i]), today: s.reading_date === todayKey, op: 0.12 + rnd(i, 6) * 0.13, fill: wedgeFill };
                 });
                 const HEAT_WEEKS = 24, HX0 = 34, HY0 = 34, HP = 15;
                 const heatSec = new Map(((readingStats?.daily || []) as any[]).map((d: any) => [d.reading_date, Number(d.seconds || 0)]));
@@ -3418,15 +3472,20 @@ const StudyApp: React.FC = () => {
                                         : (activeBook?.title || '书').charAt(0)}
                                 </div>
                             )}
-                            <div onClick={bookScoped ? undefined : () => loadReadingStats(statsReader === 'tongbao' ? 'ai' : 'tongbao')}
+                            {showPicker ? <div style={{ flex: 1, minWidth: 0 }}>
+                                {readerPicker}
+                                <div style={{ fontSize: 12, color: sInk2, marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {bookScoped ? activeBook?.title : '全部书籍'} · 阅读统计
+                                </div>
+                            </div> : <div onClick={bookScoped ? undefined : () => loadReadingStats(statsReader === 'tongbao' ? 'ai' : 'tongbao')}
                                 style={{ flex: 1, minWidth: 0, cursor: bookScoped ? 'default' : 'pointer' }}>
                                 <div style={{ fontSize: 15, fontWeight: 700, color: sInk, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 6 }}>
                                     {bookScoped ? (activeBook?.title || '本书统计') : `${statsReader === 'ai' ? aiName : humanName}的阅读统计`}
                                     {!bookScoped && <svg width="13" height="13" viewBox="0 0 13 13" fill="none" style={{ color: sInk2, flexShrink: 0 }}><path d="M2 4.5h8.5M8.5 2l2.5 2.5L8.5 7M11 8.5H2.5M4.5 6L2 8.5 4.5 11" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"/></svg>}
                                 </div>
                                 <div style={{ fontSize: 12, color: sInk2, marginTop: 2 }}>{bookScoped ? '本书统计' : `全部书籍 · 点这里看${statsReader === 'ai' ? humanName : aiName}的`}</div>
-                            </div>
-                            <button onClick={closeStats} style={{ width: 28, height: 28, borderRadius: '50%', flexShrink: 0, background: readerNightMode ? 'rgba(255,255,255,0.10)' : 'rgba(60,55,45,0.08)', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', color: sInk2, cursor: 'pointer' }}>
+                            </div>}
+                            <button aria-label="关闭统计" onClick={closeStats} style={{ width: 28, height: 28, borderRadius: '50%', flexShrink: 0, background: readerNightMode ? 'rgba(255,255,255,0.10)' : 'rgba(60,55,45,0.08)', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', color: sInk2, cursor: 'pointer' }}>
                                 <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>
                             </button>
                         </div>
@@ -3554,7 +3613,7 @@ const StudyApp: React.FC = () => {
                                     style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '8px 11px', borderRadius: 13, cursor: 'pointer', color: INK, animationDelay: '16ms' }}>
                                     <span style={{ flexShrink: 0, opacity: 0.85, display: 'flex' }}><svg width="17" height="17" viewBox="0 0 17 17" fill="none"><circle cx="8.5" cy="8.5" r="2.5" stroke="currentColor" strokeWidth="1.4"/><path d="M8.5 2v2M8.5 13v2M2 8.5h2M13 8.5h2M4.3 4.3l1.4 1.4M11.3 11.3l1.4 1.4M4.3 12.7l1.4-1.4M11.3 5.7l1.4-1.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/></svg></span>
                                     <span style={{ fontSize: 14, flex: 1, letterSpacing: '-0.01em' }}>设置</span>
-                                    <span style={{ fontSize: 12, color: INK2 }}>{humanName} / {aiName}</span>
+                                    <span style={{ fontSize: 12, color: INK2, maxWidth: '55%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{humanName} / {multi ? `${aiList.length} 位 AI` : aiName}</span>
                                 </div>
                                 <div style={{ height: '0.5px', background: 'hsla(40,8%,16%,0.10)', margin: '2px 11px' }} />
                                 {([
@@ -3601,7 +3660,7 @@ const StudyApp: React.FC = () => {
                                         ))}
                                         <div onClick={toggleDoor} style={{ padding: '7px 11px', cursor: 'pointer' }}>
                                             <div style={{ fontSize: 13, color: doorLocked ? '#16a34a' : '#ea580c' }}>{doorLocked ? '开门（解除锁定）' : '关门上锁'}</div>
-                                            <div style={{ fontSize: 11, color: INK2, marginTop: 1 }}>{doorLocked ? `当前已关门：${aiName}读不了书` : `锁上后${aiName}无法开门读书，只有你能开`}</div>
+                                            <div style={{ fontSize: 11, color: INK2, marginTop: 1 }}>{multi ? (doorLocked ? 'AI 暂时无法读书' : '锁上后所有 AI 都无法读书') : doorLocked ? `当前已关门：${aiName}读不了书` : `锁上后${aiName}无法开门读书，只有你能开`}</div>
                                         </div>
                                     </>
                                 )}
@@ -3726,26 +3785,20 @@ const StudyApp: React.FC = () => {
             )}
 
             {/* Settings overlay */}
-            {showJournal && <ReadingJournal stats={readingStats} loading={readingStatsLoading} dark={readerNightMode} close={() => setShowJournal(false)} />}
+            {showJournal && <ReadingJournal author={author} readerPicker={readerPicker} stats={readingStats} loading={readingStatsLoading} dark={readerNightMode} close={() => setShowJournal(false)} />}
             {showSettings && (
                 <>
                     <div onClick={() => setShowSettings(false)} style={{ position: 'absolute', inset: 0, zIndex: 30, background: 'rgba(30,26,20,0.24)', backdropFilter: 'blur(2px)', WebkitBackdropFilter: 'blur(2px)' as any }} />
                     <div className="hy-shelf cr-rise-in" onClick={e => e.stopPropagation()} style={{
                         position: 'absolute', left: 12, right: 12, top: 'calc(92px + env(safe-area-inset-top))', zIndex: 31, boxSizing: 'border-box',
-                        borderRadius: 24, padding: '18px 18px 14px',
+                        borderRadius: 24, padding: '14px 18px', maxHeight: 'calc(100% - 126px - env(safe-area-inset-top))',
+                        maxWidth: 440, margin: 'auto', overflowY: 'auto',
                         background: 'linear-gradient(rgba(255,255,255,0.26), rgba(255,255,255,0) 42%), rgba(252,252,252,0.62)',
                         backdropFilter: 'var(--hyalite, blur(48px) saturate(1.8))', WebkitBackdropFilter: 'var(--hyalite, blur(48px) saturate(1.8))' as any,
                         boxShadow: 'var(--hyalite-edge, 0 0 0 0 transparent), 0 18px 52px rgba(60,55,45,0.18), inset 0 1px 0 rgba(255,255,255,0.96)',
                         border: '1px solid rgba(255,255,255,0.82)',
                     }}>
-                        <div style={{ fontSize: 15, fontWeight: 700, color: INK, marginBottom: 18, letterSpacing: '-0.01em' }}>设置</div>
-                        <label style={{ fontSize: 12, color: INK2, display: 'block', marginBottom: 6 }}>我的名字</label>
-                        <input value={humanName} onChange={e => { setHumanName(e.target.value); localStorage.setItem('coread-human-name', e.target.value); }}
-                            style={{ ...vdInput, margin: '0 0 12px' }} />
-                        <label style={{ fontSize: 12, color: INK2, display: 'block', marginBottom: 6 }}>AI的名字</label>
-                        <input value={aiName} onChange={e => { setAiName(e.target.value); localStorage.setItem('coread-ai-name', e.target.value); }}
-                            style={{ ...vdInput, margin: '0 0 12px' }} />
-                        <button onClick={() => setShowSettings(false)} style={{ ...vdCta, margin: '8px 0 0' }}>完成</button>
+                        <ReaderSettings human={humanName} list={aiList} save={saveProfiles} close={() => setShowSettings(false)} input={vdInput} cta={vdCta} />
                     </div>
                 </>
             )}
@@ -3887,8 +3940,8 @@ const StudyApp: React.FC = () => {
                                     onClick={() => { rememberReturnPoint(); closeAllNotes(); const pg = findPageForParaIdx(cm.paragraph_idx); if (pg >= 0) setPage(pg + 1); }}
                                     style={{ padding: '10px 18px', cursor: 'pointer', borderBottom: `1px solid ${readerNightMode ? 'rgba(255,255,255,0.05)' : 'rgba(60,55,45,0.06)'}` }}>
                                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 5 }}>
-                                        <span style={{ width: 22, height: 22, borderRadius: '50%', background: readerNightMode ? 'rgba(255,255,255,0.12)' : 'rgba(60,55,45,0.10)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 600, color: nInk2 }}>{displayName(cm.from_who).charAt(0)}</span>
-                                        <span style={{ fontSize: 12, color: nInk2 }}>{displayName(cm.from_who)} · 批注</span>
+                                        <span style={{ width: 22, height: 22, borderRadius: '50%', background: readerNightMode ? 'rgba(255,255,255,0.12)' : 'rgba(60,55,45,0.10)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 600, color: author(cm.from_who).color }}>{displayName(cm.from_who).charAt(0)}</span>
+                                        <span style={{ fontSize: 12, color: author(cm.from_who).color }}>{displayName(cm.from_who)} · 批注</span>
                                         <span style={{ fontSize: 11, color: nInk2, marginLeft: 'auto' }}>{fmtTime(cm.created_at)}</span>
                                     </div>
                                     {cm.selected_text && (
@@ -3932,7 +3985,7 @@ const StudyApp: React.FC = () => {
                             <svg width="26" height="26" viewBox="0 0 26 26" fill="none"><rect x="5.5" y="11" width="15" height="10.5" rx="3" stroke="currentColor" strokeWidth="1.8"/><path d="M8.5 11V8.2a4.5 4.5 0 019 0V11" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/><circle cx="13" cy="16.2" r="1.6" fill="currentColor"/></svg>
                         </div>
                         <div style={{ fontSize: 17, fontWeight: 700, color: lNight ? '#ddd' : INK, marginBottom: 8 }}>{lockIntent ? '关门上锁？' : '开门？'}</div>
-                        <div style={{ fontSize: 13, color: lNight ? '#888' : INK2, lineHeight: 1.6, marginBottom: 22 }}>{lockIntent ? `锁上后${aiName}无法开门读书，只有你能开门。` : `${aiName}就能继续读书了。`}</div>
+                        <div style={{ fontSize: 13, color: lNight ? '#888' : INK2, lineHeight: 1.6, marginBottom: 22 }}>{multi ? (lockIntent ? '锁上后，AI 暂时无法读书，只有你能开门。' : '所有 AI 都能继续读书了。') : lockIntent ? `锁上后${aiName}无法开门读书，只有你能开门。` : `${aiName}就能继续读书了。`}</div>
                         <button onClick={confirmDoor} style={{ display: 'block', width: '100%', padding: '13px 0', borderRadius: 999, border: 'none', background: lockRed, color: '#fff', fontSize: 15, fontWeight: 600, cursor: 'pointer', marginBottom: 10 }}>
                             {lockIntent ? '关门上锁' : '开门'}
                         </button>

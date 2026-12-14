@@ -71,8 +71,18 @@ export const api = {
     request(`/v1/books/${bookId}/finish`, {
       method: 'POST', body: JSON.stringify({ finished_date: finishedDate }),
     }),
-  fetchReadingStats: (today: string) =>
-    request(`/v1/reading-stats?today=${encodeURIComponent(today)}`),
+  fetchReadingStats: (today: string, reader = 'tongbao', bookId?: number) => {
+    const params = new URLSearchParams({ today, reader });
+    if (bookId != null) params.set('book_id', String(bookId));
+    return request(`/v1/reading-stats?${params}`);
+  },
+  mergeReader: async (body: { dryRun: true; humanName: string; moves: { from: string; to: string }[] } | { token: string; confirmed: true }) => {
+    const res = await fetch(`${BASE}/v1/reading-room/merge-reader`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-owner-key': ROOM_OWNER_KEY }, body: JSON.stringify(body) });
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.message || result.error || '无法合并，请重新预览');
+    return result;
+  },
   addReadingNote: (data: { content: string; book_id?: number; reading_date?: string; from_who?: string }) =>
     request('/v1/reading-notes', { method: 'POST', body: JSON.stringify(data) }),
   deleteBook: (bookId: number) =>

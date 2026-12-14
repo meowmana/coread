@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
+import { AI_LIST_KEY } from '../lib/reader-names.mjs';
 import { api } from './api';
 import { flushReading } from './useReadingClock';
 import { duration } from './ReadingJournal';
 
-const KEYS = ['coread-human-name', 'coread-ai-name', 'coread-font-size', 'coread-brightness', 'coread-night-mode'];
+const KEYS = ['coread-human-name', 'coread-ai-name', AI_LIST_KEY, 'coread-font-size', 'coread-brightness', 'coread-night-mode'];
 export default function BackupControls() {
     const [preview, setPreview] = useState<any>(null);
     const [busy, setBusy] = useState(false);

@@ -7,7 +7,7 @@ export function duration(seconds: number) {
     return s >= 3600 ? `${Math.floor(s / 3600)} 小时 ${Math.floor(s % 3600 / 60)} 分` : s >= 60 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒` : `${s} 秒`;
 }
 
-export default function ReadingJournal({ stats, loading, dark, close }: any) {
+export default function ReadingJournal({ stats, loading, dark, close, readerPicker, author }: any) {
     const [selected, setSelected] = useState(localDay(Date.now()));
     const today = new Date(); today.setHours(12, 0, 0, 0);
     // Exactly twelve calendar weeks including this week, Monday first.
@@ -22,6 +22,7 @@ export default function ReadingJournal({ stats, loading, dark, close }: any) {
     return <div className={`reliability-overlay ${dark ? 'dark' : ''}`} onClick={close}>
         <section className="reliability-panel" role="dialog" aria-modal="true" aria-label="阅读记录" onClick={e => e.stopPropagation()}>
             <header><h2>阅读记录</h2><button onClick={close} aria-label="关闭阅读记录">×</button></header>
+            {readerPicker}
             {loading ? <p>正在整理阅读足迹…</p> : !stats ? <p>暂时无法读取记录，请重试。</p> : <>
                 <div className="journal-summary">
                     <div>今日<strong>{duration(stats.today_seconds)}</strong></div>
@@ -47,7 +48,7 @@ export default function ReadingJournal({ stats, loading, dark, close }: any) {
                         <dt>完成日期</dt><dd>{book.finished_at || '尚未完成'}</dd></dl>
                 </details>) : <p className="muted">打开一本书，开始记录阅读。</p>}
                 <h3>共读批注</h3>
-                {stats.notes.length ? stats.notes.map((note: any) => <article key={note.id} className="journal-book"><small>{note.from_who} · {note.book_title || note.reading_date || '阅读记录'}</small><p>{note.content}</p></article>) : <p className="muted">暂无阅读批注。</p>}
+                {stats.notes.length ? stats.notes.map((note: any) => <article key={note.id} className="journal-book"><small><span style={{ color: author(note.from_who).color }}>{author(note.from_who).name}</span> · {note.book_title || note.reading_date || '阅读记录'}</small><p>{note.content}</p></article>) : <p className="muted">暂无阅读批注。</p>}
             </>}
         </section>
     </div>;

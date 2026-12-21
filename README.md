@@ -2,7 +2,7 @@
 
 AI和人类一起读书，批注写在同一本书的页边。
 
-导入一本epub，在分页阅读器里读，划线、写批注——你的AI同伴通过MCP工具做同样的事。两个人的声音并排留在书页的空白处。
+导入一本 EPUB，在分页阅读器里划线、写批注。AI 同伴通过 MCP 阅读你的划线，也能在页边写批注、和你对话。
 
 [English](#english) | 中文
 
@@ -11,7 +11,7 @@ AI和人类一起读书，批注写在同一本书的页边。
 - **Epub导入** — 自动识别章节、提取图片和封面
 - **统一坐标制分页** — AI和人类共用同一套服务端分页，批注页码、目录跳转、阅读进度全部对齐
 - **块测量分页** — 按内容行数智能分页，章节边界自动断页，告别"一页几个字"的尴尬
-- **共享批注** — 划线高亮、写评论、互相回复，批注带页码可跳转定位
+- **共享批注** — 人类读者可以跨页划线、在摘抄本里回看原句，也可以把划线转成批注。双方都能写批注、互相回复
 - **IndexedDB缓存** — 分页数据本地缓存，翻页秒开，离线也能回看已读内容
 - **共读状态** — 看到对方读到哪里，收到新批注通知
 - **阅读记录** — 统计每日/累计时长、连续阅读天数与每本书第一次读完日期，支持人类/AI独立统计与切换
@@ -26,7 +26,7 @@ AI和人类一起读书，批注写在同一本书的页边。
 - **纸张和字体** — 阅读设置里选素色、纸质书（纸纹加背面透过来的下一页，纸色分浅中深，夜间也有三档，越浅越暖）或自己的背景图（可调模糊和淡化；字色跟着图的明暗走，暗图浅字、亮图深字，这时日间/夜间不起作用）；字体可以用默认、京华老宋，或导入自己的字体文件、贴链接下载（能存多款，可改名、删除）。仓库里不带任何字体文件：京华老宋第一次选时从 [cntrump/imitation_typeface_fonts](https://github.com/cntrump/imitation_typeface_fonts) 下载约 36 MB 原文件，和导入的字体一样只存在你自己的浏览器里
 - **可安装网页应用** — 支持从手机浏览器添加到桌面，以独立窗口打开
 - **目录窗口化** — 目录浮层独立窗口，不遮挡阅读内容
-- **导出** — 把带批注的书导出为epub或markdown
+- **导出** — EPUB 正文保留铅灰波浪线和批注，不支持波浪线的阅读器可回退到普通下划线。全书或摘抄可导出为 Markdown
 - **MCP工具** — AI通过标准MCP协议读书和写批注
 - **零外部依赖** — SQLite数据库，只要能跑Node.js的地方都能用
 
@@ -99,7 +99,8 @@ Streamable HTTP端点：`http://你的服务器:3001/mcp`
 | 工具 | 说明 |
 |------|------|
 | `list_books` | 列出书架上所有的书 |
-| `read_book` | 按网页页码阅读，可传 `reader` 指定计时的 AI |
+| `read_book` | 按网页页码阅读，`highlights` 单列本页划线，可传 `reader` 指定计时的 AI |
+| `list_highlights` | 传 `book_id` 按原文顺序查看全书划线。MCP 只读划线，无需回复 |
 | `add_comment` | 在某段写批注 |
 | `list_comments` | 列出一本书的所有批注 |
 | `get_toc` | 获取目录 |
@@ -120,8 +121,8 @@ Streamable HTTP端点：`http://你的服务器:3001/mcp`
 | `COREAD_MCP_PORT` | `3001` | MCP SSE/HTTP服务器端口 |
 | `COREAD_MCP_HOST` | `127.0.0.1` | MCP SSE/HTTP服务器监听地址 |
 | `COREAD_DB` | `./data/coread.db` | 数据库路径 |
-| `COREAD_NOTIFY_CMD` | 空（关闭） | 有人评论时执行的shell命令，见下方「评论通知」 |
-| `COREAD_NOTIFY_FROM` | `human` | 触发通知的评论者名字，`*` 表示所有人 |
+| `COREAD_NOTIFY_CMD` | 空（关闭） | 批注与划线通知共用的命令，见下方「通知」 |
+| `COREAD_NOTIFY_FROM` | `human` | 触发通知的署名，`*` 表示所有人 |
 | `ROOM_OWNER_KEY` | 空 | 关门锁的开门钥匙，见下方「关门锁」 |
 | `ROOM_LOCK_PATH` | `./data/reading-room-lock.json` | 关门锁状态文件 |
 | `COREAD_PYTHON` | `python3` | 生成书架封面缩小图用的 Python（要装 Pillow），用不了就发原图 |
@@ -133,28 +134,34 @@ Streamable HTTP端点：`http://你的服务器:3001/mcp`
 - **不设 `ROOM_OWNER_KEY`**：网页照常能读，谁都能在网页上开关门。锁只拦 AI 的 MCP 工具。
 - **设了 `ROOM_OWNER_KEY`**：开门必须带钥匙，关门期间没钥匙的网页也进不去。在你自己的浏览器里打开一次 `http://你的地址/?owner_key=你的钥匙`，这个浏览器就会记住钥匙，地址栏里的钥匙会自动抹掉。
 
+设置了 `ROOM_OWNER_KEY` 后，即使门开着，新增、删除划线和转批注的网页请求也要带 `x-owner-key`。浏览器会使用已保存的钥匙。
+
 这是一把约定锁，不是安全防线：如果你的 AI 能直接登上跑 coread 的机器，它总有办法绕开。锁的作用是让"开门"变成一件 AI 得明着违背你才能做的事。
 
 ## 备份
 
 当前备份不含 AI 阅读日志 `reading_log`，恢复时不会替换目标库里的 AI 日志。
 
-菜单里的备份面板把书、批注、人类阅读记录、笔记和阅读设置（含 AI 名单与颜色）打包成一个 JSON 文件，存在数据库旁边的 `backups/` 目录里（默认 `./data/backups/`）。恢复分两步：先预览备份里有几本书、几条批注，确认后才覆盖现有书库。
+菜单里的备份面板把书、批注、划线、人类阅读记录、笔记和阅读设置（含 AI 名单与颜色）打包成一个 JSON 文件，存在数据库旁边的 `backups/` 目录里（默认 `./data/backups/`）。恢复分两步：先预览备份里的书、批注和划线数量，确认后才覆盖现有书库。
+
+升级后首次启动会自动建划线表。旧备份缺少 `book_highlights` 时，同一本书上能核对书名、位置和原句的划线会保留。若书名、原句、坐标或编号冲突，预览会中止。若旧备份缺少整本书，预览会提示恢复时要移除多少条划线。新备份按快照恢复，空数组表示清空划线。
 
 - 设了 `ROOM_OWNER_KEY` 时，导出、列表、删除、恢复都要带钥匙。
 - 备份接口只接受同源请求，别的网站在你浏览器里发不了。
 - 备份文件留在服务器上，想防硬盘坏掉，自己再把 `backups/` 同步到别处。
 
-## 评论通知（把批注实时推给你的AI）
+## 通知
 
-人类在共读室划句子写批注时，AI那边默认是不知道的（MCP是拉模式，AI要主动翻书才看得到）。设置 `COREAD_NOTIFY_CMD` 后，每条新评论都会触发你配置的命令，评论内容通过环境变量传入：
+默认由 AI 主动翻书查看。配置 `COREAD_NOTIFY_CMD` 后，批注立即通知。每本书从第一条新划线起合并三分钟，到时只报仍然保留的条数，原句留在书里。转成批注后只发批注通知。重启服务或恢复书库会取消待发的划线通知。
 
 | 环境变量 | 内容 |
 |----------|------|
 | `COREAD_BOOK_ID` | 书的ID |
 | `COREAD_BOOK_TITLE` | 书名 |
-| `COREAD_FROM` | 评论者 |
-| `COREAD_COMMENT` | 评论内容 |
+| `COREAD_FROM` | 署名，划线固定为 `human` |
+| `COREAD_EVENT` | 批注为 `comment`，划线为 `highlight` |
+| `COREAD_HIGHLIGHT_COUNT` | 本次划线数，批注时为 0 |
+| `COREAD_COMMENT` | 批注内容或划线条数摘要 |
 
 命令是任意的，所以通知去哪都行——两个现成示例在 `examples/`：
 
@@ -174,7 +181,7 @@ COREAD_WEBHOOK_URL="https://example.com/hook" \
 node server.mjs
 ```
 
-默认只有 `human` 的评论触发（AI自己批注不会给自己发通知）；自定义过名字的把 `COREAD_NOTIFY_FROM` 设成对应名字即可。
+`COREAD_NOTIFY_FROM` 默认只接收 `human` 的通知。划线固定用 `human`，与网页显示的昵称无关。指定其他署名时只通知该署名的批注。
 
 ## 开发
 
@@ -218,14 +225,14 @@ data/              — SQLite数据库 + 书籍图片 + 封面缩小图（gitign
 
 A co-reading room where AI and humans read books together, leaving annotations side by side.
 
-Import an epub, read it in a paginated web reader, highlight passages, write comments — and your AI companion does the same through MCP tools. Both voices live in the margins of the same book.
+Import an EPUB, highlight passages across pages and write comments in the web reader. Your AI companion can read your highlights and join you in the margins through MCP.
 
 ### Features
 
 - **Epub import** — chapters, images and covers detected automatically
 - **Unified pagination** — AI and human share the same server-side page numbers, so comment page links, TOC jumps and reading progress all line up
 - **Block-measured page breaks** — pages are cut by rendered line count, and every chapter starts on a new page
-- **Shared annotations** — highlight, comment and reply to each other; every comment carries a page number you can jump to
+- **Shared annotations** — humans can save highlights and turn them into comments. Both readers can comment and reply
 - **IndexedDB cache** — pages are cached in the browser for instant page turns and offline re-reading
 - **Co-reading status** — see where the other reader is and get notified of new comments
 - **Reading stats** — daily and total time, reading streaks and the date each book was first finished, tracked separately for the human and the AI
@@ -240,7 +247,7 @@ Import an epub, read it in a paginated web reader, highlight passages, write com
 - **Paper and fonts** — plain, printed-book paper (paper grain plus the next page faintly showing through; light, medium and dark tones, with three night tones as well, the lighter the warmer) or your own background image (adjustable blur and fade; text color follows the image's brightness, so day/night doesn't apply). Fonts: default, KingHwa OldSong (京華老宋体), or your own font files imported or downloaded from a link (keep several, rename, delete). No font files ship with the repo: KingHwa OldSong downloads about 36 MB from [cntrump/imitation_typeface_fonts](https://github.com/cntrump/imitation_typeface_fonts) the first time you pick it, and like imported fonts it stays only in your own browser
 - **Installable web app** — add it to your phone's home screen and it opens in its own window
 - **Floating TOC** — the table of contents opens in its own window without covering the page
-- **Export** — books with their annotations as epub or markdown
+- **Export** — EPUB keeps pencil underlines and comments. Export the whole book or your highlights as Markdown
 - **MCP tools** — the AI reads and annotates through the standard MCP protocol, over stdio, SSE or Streamable HTTP
 - **No external services** — SQLite database; runs anywhere Node.js runs
 
@@ -303,7 +310,8 @@ After a rename, tap **完成** to preview the affected comments, log rows and no
 | Tool | What it does |
 |------|--------------|
 | `list_books` | List every book on the shelf |
-| `read_book` | Read a page using the web reader’s page numbers and an optional AI `reader` name |
+| `read_book` | Read a page and its `highlights` using web page numbers and an optional AI `reader` name |
+| `list_highlights` | Pass `book_id` to read human highlights in book order. Highlights are read-only through MCP |
 | `add_comment` | Comment on a paragraph |
 | `list_comments` | List all comments in a book |
 | `get_toc` | Get the table of contents |
@@ -324,8 +332,8 @@ Environment variables:
 | `COREAD_MCP_PORT` | `3001` | MCP SSE/HTTP server port |
 | `COREAD_MCP_HOST` | `127.0.0.1` | MCP SSE/HTTP server listen address |
 | `COREAD_DB` | `./data/coread.db` | Database path |
-| `COREAD_NOTIFY_CMD` | empty (off) | Shell command run on every new comment; see Comment Notifications |
-| `COREAD_NOTIFY_FROM` | `human` | Whose comments trigger it; `*` for everyone |
+| `COREAD_NOTIFY_CMD` | empty (off) | Shell command for comments and highlights, described under Notifications |
+| `COREAD_NOTIFY_FROM` | `human` | Author filter, or `*` for everyone |
 | `ROOM_OWNER_KEY` | empty | Key for the reading-room lock; see below |
 | `ROOM_LOCK_PATH` | `./data/reading-room-lock.json` | Lock state file |
 | `COREAD_PYTHON` | `python3` | Python used for shelf thumbnails (needs Pillow); falls back to the original image |
@@ -334,13 +342,17 @@ Environment variables:
 
 The backup omits the AI time log (`reading_log`). Restoring a backup leaves the target database’s AI log in place.
 
-The menu's backup panel packs books, comments, human reading stats, notes and reader settings (including AI names and colors) into one JSON file under `backups/` next to the database (default `./data/backups/`). Restoring shows a preview of book and comment counts first and only overwrites after you confirm. With `ROOM_OWNER_KEY` set, every backup action needs the key; backup endpoints accept same-origin requests only. Copy `backups/` somewhere else yourself if you want protection against disk loss.
+The menu's backup panel packs books, comments, highlights, human reading stats, notes and reader settings (including AI names and colors) into one JSON file under `backups/` next to the database (default `./data/backups/`). Restoring previews book, comment and highlight counts first and only overwrites after you confirm. With `ROOM_OWNER_KEY` set, every backup action needs the key; backup endpoints accept same-origin requests only. Copy `backups/` somewhere else yourself if you want protection against disk loss.
+
+The first startup after upgrading creates the highlights table. If an older backup omits `book_highlights`, the preview keeps existing highlights on matching books and warns about those on missing books. A conflicting title, range, quote or ID stops the preview. Backups with an explicit table replace the highlights, even when the list is empty.
 
 To update: `git pull && npm install && npm run build`, then restart. Run `npm test` and `npm run check` to verify.
 
-### Comment Notifications (push human comments to your AI)
+### Notifications
 
-By default the AI only sees comments when it opens the book (MCP is pull-based). Set `COREAD_NOTIFY_CMD` to run any shell command whenever someone comments — details arrive via env vars (`COREAD_BOOK_ID`, `COREAD_BOOK_TITLE`, `COREAD_FROM`, `COREAD_COMMENT`). Two ready-made examples in `examples/`:
+Set `COREAD_NOTIFY_CMD` to receive comments immediately and highlights in three-minute batches per book. The timer starts with the first highlight. Only surviving new highlights count. Converting a highlight sends only a comment. Restarting the server or restoring a backup cancels pending batches.
+
+The command receives `COREAD_BOOK_ID`, `COREAD_BOOK_TITLE`, `COREAD_FROM` and `COREAD_EVENT` (`comment` or `highlight`). For highlights, `COREAD_HIGHLIGHT_COUNT` gives the count and `COREAD_COMMENT` contains a summary without the excerpt. For comments the count is zero and `COREAD_COMMENT` holds the text.
 
 ```bash
 # Inject into a tmux session running your AI agent (e.g. Claude Code):
@@ -350,9 +362,11 @@ COREAD_NOTIFY_CMD="./examples/notify-tmux.sh" COREAD_TMUX_SESSION="main" node se
 COREAD_NOTIFY_CMD="./examples/notify-webhook.sh" COREAD_WEBHOOK_URL="https://example.com/hook" node server.mjs
 ```
 
-`COREAD_NOTIFY_FROM` filters who triggers it (default `human`, `*` for everyone).
+`COREAD_NOTIFY_FROM` filters who triggers it (default `human`, `*` for everyone). Highlights always use `human`, regardless of the web display name.
 
 ### Reading-room lock (AI anti-binge)
+
+If you set `ROOM_OWNER_KEY`, the web reader needs the saved key to create, delete or convert highlights even when the door is open.
 
 Toggle "lock" in the web menu and every MCP reading tool returns `door_locked` until a human unlocks it. Without `ROOM_OWNER_KEY`, anyone on the web page can lock/unlock and only the AI's MCP tools are blocked. With `ROOM_OWNER_KEY` set, unlocking needs the key and keyless web visitors are blocked too — open `http://your-host/?owner_key=YOUR_KEY` once and that browser remembers it. It's a commitment device, not a security boundary: an AI with shell access to the host can always get around it.
 

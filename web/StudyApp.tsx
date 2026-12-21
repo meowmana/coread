@@ -2550,7 +2550,7 @@ const StudyApp: React.FC = () => {
             ? `${(bookTitle || `book-${bookId}`).replace(/[/\\:*?"<>|]/g, '_')}-摘抄.md`
             : '共读室-摘抄本.md';
         try {
-            const blob = await api.exportHighlightsMd(bookId);
+            const blob = await api.exportHighlightsMd(bookId, humanName);
             saveBlobFile(blob, safeName);
         } catch (e: any) { toast(fmtHighlightErr(e, '导出摘抄失败')); }
     };

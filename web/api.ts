@@ -14,6 +14,20 @@ export const ROOM_OWNER_KEY = (() => {
   } catch { return ''; }
 })();
 
+export interface BookHighlight {
+  id: number;
+  book_id: number;
+  book_title?: string;
+  reader: string;
+  from_who: string;
+  paragraph_idx: number;
+  sel_start_idx: number;
+  sel_end_idx: number;
+  sel_end_para_idx: number | null;
+  selected_text: string;
+  created_at: string;
+}
+
 async function request(path: string, opts?: RequestInit) {
   const res = await fetch(`${BASE}${path}`, {
     headers: { 'Content-Type': 'application/json', 'x-owner-key': ROOM_OWNER_KEY },
@@ -44,6 +58,33 @@ export const api = {
     request(`/v1/books/${bookId}/comment`, { method: 'POST', body: JSON.stringify(data) }),
   deleteBookComment: (commentId: number) =>
     request(`/v1/books/comment/${commentId}`, { method: 'DELETE' }),
+  fetchBookHighlights: (bookId: number): Promise<{ highlights: BookHighlight[] }> =>
+    request(`/v1/books/${bookId}/highlights`),
+  fetchAllHighlights: (): Promise<{ highlights: BookHighlight[] }> =>
+    request('/v1/books/highlights'),
+  addBookHighlight: (bookId: number, data: {
+    paragraph_idx: number;
+    sel_start_idx: number;
+    sel_end_idx: number;
+    sel_end_para_idx?: number;
+    selected_text: string;
+  }): Promise<{ ok: boolean; id: number; created: boolean; highlight: BookHighlight }> =>
+    request(`/v1/books/${bookId}/highlights`, { method: 'POST', body: JSON.stringify(data) }),
+  convertHighlightToComment: (bookId: number, highlightId: number, content: string) =>
+    request(`/v1/books/${bookId}/highlights/${highlightId}`, { method: 'PATCH', body: JSON.stringify({ content }) }),
+  deleteBookHighlight: (bookId: number, highlightId: number): Promise<{ ok: boolean; deleted: number }> =>
+    request(`/v1/books/${bookId}/highlights/${highlightId}`, { method: 'DELETE' }),
+  exportHighlightsMd: async (bookId?: number, humanName?: string): Promise<Blob> => {
+    const path = bookId != null ? `/v1/books/${bookId}/highlights?format=md` : '/v1/books/highlights?format=md';
+    const headers: Record<string, string> = { 'x-owner-key': ROOM_OWNER_KEY };
+    if (humanName) headers['x-coread-human-name'] = encodeURIComponent(humanName);
+    const res = await fetch(`${BASE}${path}`, { headers });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw Object.assign(new Error(`${res.status} ${text || res.statusText}`), { status: res.status });
+    }
+    return res.blob();
+  },
   syncBookPagination: (bookId: number, data: any) =>
     request(`/v1/books/${bookId}/pagination`, { method: 'POST', body: JSON.stringify(data) }),
   updateBookProgress: (bookId: number, paragraphIdx: number, paragraphOffset = 0) =>
@@ -91,7 +132,10 @@ export const api = {
     request(`/v1/books/${bookId}/toc`),
   exportBook: async (bookId: number, format = 'epub') => {
     const res = await fetch(`${BASE}/v1/books/${bookId}/export?format=${format}`, { headers: { 'x-owner-key': ROOM_OWNER_KEY } });
-    if (!res.ok) throw new Error('Export failed');
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw Object.assign(new Error(`${res.status} ${text || res.statusText}`), { status: res.status });
+    }
     return res.blob();
   },
   // thumb：书架封面要缩小图（服务端没装 Pillow 时照样回原图）

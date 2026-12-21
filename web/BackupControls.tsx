@@ -14,6 +14,13 @@ export default function BackupControls() {
         try { await action(); } catch (e: any) { setMessage(e.message || '操作失败，原数据未改动'); }
         finally { setBusy(false); }
     }
+    const previewWarnings = [
+        ...(typeof preview?.warning === 'string' && preview.warning.trim() ? [preview.warning.trim()] : []),
+        ...(Array.isArray(preview?.warnings) ? preview.warnings.map((w: any) => String(w || '').trim()).filter(Boolean) : []),
+    ];
+    const previewHighlights = typeof preview?.highlights === 'number'
+        ? preview.highlights
+        : (typeof preview?.counts?.highlights === 'number' ? preview.counts.highlights : 0);
     return <section className="backup-controls" aria-label="备份与恢复">
         <h3>备份与恢复</h3>
         <button disabled={busy} onClick={() => run(async () => {
@@ -36,10 +43,11 @@ export default function BackupControls() {
                 });
             }} />
         </label>
-        <p className="muted">包含书籍、封面、位置、批注、阅读记录及阅读设置；不包含密钥与隧道配置。最大 64 MiB。</p>
+        <p className="muted">包含书籍、封面、位置、批注、划线、阅读记录及阅读设置；不包含密钥与隧道配置。最大 64 MiB。</p>
         {preview && <div className="backup-preview" role="region" aria-label="备份预览">
             <strong>恢复预览 · 版本 {preview.schemaVersion}</strong>
-            <p>{preview.createdAt}<br />{preview.books} 本书 · {preview.comments} 条批注 · {preview.coversAndImages} 张图片<br />{preview.readingDays} 个阅读日 · {duration(preview.readingSeconds)}</p>
+            <p>{preview.createdAt}<br />{preview.books} 本书 · {preview.comments} 条批注{previewHighlights > 0 ? ` · ${previewHighlights} 条划线` : ''} · {preview.coversAndImages} 张图片<br />{preview.readingDays} 个阅读日 · {duration(preview.readingSeconds)}</p>
+            {previewWarnings.map((w, i) => <p key={i} className="backup-warning">{w}</p>)}
             <p>确认后将替换当前书库及阅读记录。请先导出当前数据；五分钟后预览失效。</p>
             <button disabled={busy} onClick={() => setPreview(null)}>取消</button>
             <button disabled={busy} onClick={() => run(async () => {

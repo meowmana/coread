@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useCallback, useRef, startTransition, useLayoutEffect, useMemo } from 'react';
-import { api, BASE, ROOM_OWNER_KEY } from './api';
+import { api, BASE, ROOM_OWNER_KEY, type BookHighlight } from './api';
 import ReaderSettings from './ReaderSettings';
 import { readProfiles, resolveAuthor, storeProfiles } from './readerProfiles.mjs';
 import { AI_LIST_KEY, readerKey, UNASSIGNED } from '../lib/reader-names.mjs';
@@ -11,6 +11,8 @@ import './vendor-hyalite.js';
 import { measurePageLines, focusRange, stepFocusIndex, type LineRect, type FocusUnit, type FocusBlock } from './lineFocus';
 import { readerColumns, type PageLayout } from './readerSpread';
 import { createSegmenter, splitAssistTokens, placeTokens, tokenStyle, assistActive, assistSpacing, type AssistToken, type AssistOpts, type SpacingLevel } from './assistRead';
+import { getPencilWaveBorderStyle, resolvePencilWaveCaps, type MarkSpanLike, type PencilWaveCaps } from './coreadPencilWave';
+import { isSelectionAtPageEnd, mergeCrossPageSelection, hasParagraphGap, formatAnchorPreview, shouldCancelCrossPageOnTurn, crossPageGapLabel, MAX_SELECTION_PARAS, MAX_SELECTION_UTF16, type CrossPageAnchor } from './coreadCrossPage';
 
 const INK = 'hsl(40, 8%, 16%)';
 const INK2 = 'hsl(40, 5%, 48%)';
@@ -98,6 +100,7 @@ interface Book {
     total_pages?: number;
     pagination_source?: 'browser' | 'fallback';
     comment_count: number;
+    highlight_count?: number;
     cover_image?: string | null;
     last_read_at?: string | null;
     last_opened_at?: string | null;
@@ -113,7 +116,9 @@ interface ReadingStats {
     longestStreak: number;
     readingDays: number;
     daily: { reading_date: string; seconds: number }[];
-    books: { id: number; title: string; total_seconds: number; finished_at: string | null; last_read_at: string | null }[];
+    highlight_count?: number;
+    highlight_counts?: Record<number, number>;
+    books: { id: number; title: string; total_seconds: number; highlight_count?: number; finished_at: string | null; last_read_at: string | null }[];
     notes: { id: number; book_id: number | null; book_title: string | null; reading_date: string | null; from_who: string; content: string; created_at: string }[];
 }
 interface PageBreak { paraIndex: number; offset: number; }
@@ -557,6 +562,71 @@ const focusEdgeStyle = (night: boolean): React.CSSProperties => ({
 });
 const focusVeil = (night: boolean) => night ? 'rgba(26,26,26,0.62)' : 'rgba(255,252,243,0.62)';
 
+// 手绘颗粒铅笔波浪线由 ./coreadPencilWave 提供（4× 9-slice border-image + box-decoration-break: slice）
+
+const fmtHighlightErr = (e: any, fallback: string) => {
+    const status = Number(e?.status);
+    const msg = String(e?.message || '');
+    if (status === 409 || msg.includes('409')) return '原文已变动，暂时无法操作这条划线';
+    if (status === 403 || msg.includes('403')) return '只能操作自己的划线';
+    if (status === 404 || msg.includes('404')) return '这条划线已经不在了';
+    if (status === 400 || msg.includes('400')) return '选区无效，请重新选中句子';
+    return `${fallback}: ${msg || '未知错误'}`;
+};
+
+const fmtMarkTime = (ts?: string) => {
+    if (!ts) return '';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return ts.slice(0, 10);
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${mm}-${dd} ${hh}:${mi}`;
+};
+
+type FragHighlight = BookHighlight & Pick<MarkSpanLike, '_origStart' | '_origEnd'>;
+
+interface AnnotatedRun {
+    from: number;
+    to: number;
+    notePiece: { from: number; to: number; h: Comment } | null;
+    marks: FragHighlight[];
+}
+
+// 批注层与划线层独立求交切出原子区间，互不截断、同处可叠加
+function splitAnnotatedRuns(
+    textLen: number,
+    notePieces: { from: number; to: number; h: Comment }[],
+    marks: FragHighlight[],
+    clipFrom = 0,
+    clipTo = textLen,
+): AnnotatedRun[] {
+    const clampedMarks = marks
+        .map(m => ({ m, from: Math.max(clipFrom, m.sel_start_idx), to: Math.min(clipTo, m.sel_end_idx) }))
+        .filter(x => x.from < x.to);
+    const pts = new Set<number>([clipFrom, clipTo]);
+    for (const p of notePieces) {
+        if (p.to <= clipFrom || p.from >= clipTo) continue;
+        pts.add(Math.max(clipFrom, p.from));
+        pts.add(Math.min(clipTo, p.to));
+    }
+    for (const x of clampedMarks) {
+        pts.add(x.from);
+        pts.add(x.to);
+    }
+    const sorted = Array.from(pts).sort((a, b) => a - b);
+    const runs: AnnotatedRun[] = [];
+    for (let i = 0; i < sorted.length - 1; i++) {
+        const from = sorted[i], to = sorted[i + 1];
+        if (from >= to) continue;
+        const notePiece = notePieces.find(p => p.from <= from && p.to >= to) || null;
+        const hitMarks = clampedMarks.filter(x => x.from <= from && x.to >= to).map(x => x.m);
+        runs.push({ from, to, notePiece, marks: hitMarks });
+    }
+    return runs;
+}
+
 const lsGet = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch {} };
 const ASSIST_DEMO = '对于一种被认为已经过时的音乐格式，录音带的销售目前似乎正在快速推进。';
@@ -593,6 +663,9 @@ const StudyApp: React.FC = () => {
     const [readerSize, setReaderSize] = useState({ width: 0, height: 0 });
     const savedParaIdxRef = useRef<number | null>(null);
     const savedParaOffsetRef = useRef(0);
+    const skipProgressSaveRef = useRef(false);
+    const pendingReturnParaRef = useRef<number | null>(null);
+    const allParasRef = useRef<Paragraph[]>([]);
     const currentParaIdxRef = useRef<number | null>(null);
     // 读到的位置（段号+段内字数）。只在翻页/跳转让它离开可见页时更新，转屏重排不改它，否则每转一次往前挪
     const anchorPosRef = useRef<{ idx: number; off: number } | null>(null);
@@ -606,11 +679,25 @@ const StudyApp: React.FC = () => {
     const [selectedText, setSelectedText] = useState('');
     const [selRange, setSelRange] = useState<{ startPara: number; endPara: number; start: number; end: number } | null>(null);
     const [activeComments, setActiveComments] = useState<Comment[]>([]);
+    const [bookHighlights, setBookHighlights] = useState<BookHighlight[]>([]);
+    const [activeMarks, setActiveMarks] = useState<BookHighlight[]>([]);
+    const [convertingMark, setConvertingMark] = useState<BookHighlight | null>(null);
+    const [bookMarksPhase, setBookMarksPhase] = useState<'closed' | 'open' | 'closing'>('closed');
+    const [shelfMarksPhase, setShelfMarksPhase] = useState<'closed' | 'open' | 'closing'>('closed');
+    const [shelfMarks, setShelfMarks] = useState<BookHighlight[]>([]);
+    const [shelfMarksLoading, setShelfMarksLoading] = useState(false);
+    const shelfMarksReqSeq = useRef(0);
+    const highlightSubmittingRef = useRef(false);
     const [replyingTo, setReplyingTo] = useState<Comment | null>(null);
     const [newReplies, setNewReplies] = useState<ReplyNotice[]>([]);
     const [showReplies, setShowReplies] = useState(false);
     const [returnPoint, setReturnPoint] = useState<{ page: number; paraIdx: number | null } | null>(null);
-    const [floatingBar, setFloatingBar] = useState<{ startPara: number; endPara: number; text: string; start: number; end: number } | null>(null);
+    const [floatingBar, setFloatingBar] = useState<{ startPara: number; endPara: number; text: string; start: number; end: number; spansImage?: boolean; hasHiddenGap?: boolean; tooLong?: boolean } | null>(null);
+    const [crossPageAnchor, setCrossPageAnchor] = useState<CrossPageAnchor | null>(null);
+    const crossPageAnchorRef = useRef<CrossPageAnchor | null>(null);
+    crossPageAnchorRef.current = crossPageAnchor;
+    const activeBookIdRef = useRef<number | null>(null);
+    activeBookIdRef.current = activeBook?.id ?? null;
 
     const [showToc, setShowToc] = useState(false);
     const [tocPhase, setTocPhase] = useState<'closed' | 'open' | 'closing'>('closed');
@@ -870,7 +957,19 @@ const StudyApp: React.FC = () => {
     };
     const openReaderMenu = () => { setReaderMenuPhase('anim'); setTimeout(() => setReaderMenuPhase(p => p === 'anim' ? 'open' : p), 330); };
     const closeReaderMenu = () => { setReaderMenuPhase('closing'); setTimeout(() => setReaderMenuPhase(p => p === 'closing' ? 'closed' : p), 180); };
+    const openShelfMarks = () => {
+        const seq = ++shelfMarksReqSeq.current;
+        setShelfMarksPhase('open');
+        setShelfMarksLoading(true);
+        api.fetchAllHighlights()
+            .then(d => { if (seq === shelfMarksReqSeq.current) setShelfMarks(Array.isArray(d?.highlights) ? d.highlights : []); })
+            .catch((e: any) => { if (seq === shelfMarksReqSeq.current) toast(fmtHighlightErr(e, '加载摘抄失败')); })
+            .finally(() => { if (seq === shelfMarksReqSeq.current) setShelfMarksLoading(false); });
+    };
+    const closeShelfMarks = () => { setShelfMarksPhase('closing'); setTimeout(() => setShelfMarksPhase(p => p === 'closing' ? 'closed' : p), 240); };
+    const closeBookMarks = () => { setBookMarksPhase('closing'); setTimeout(() => setBookMarksPhase(p => p === 'closing' ? 'closed' : p), 240); };
     const author = useCallback((from?: string) => resolveAuthor(from, humanName, aiList, readerNightMode), [humanName, aiList, readerNightMode]);
+    const canEditHighlight = useCallback((m: BookHighlight) => author(m.from_who).canDelete, [author]);
     const displayName = (from?: string) => author(from).name;
     const saveProfiles = async (human: string, list: { name: string; color: number }[], merged: number) => {
         let saved = true;
@@ -892,7 +991,7 @@ const StudyApp: React.FC = () => {
     const suppressTapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const toggleBar = () => {
-        if (activeComments.length > 0) setActiveComments([]);
+        if (activeComments.length > 0 || activeMarks.length > 0) { setActiveComments([]); setActiveMarks([]); }
         else setFabVisible(v => !v);
     };
 
@@ -1044,10 +1143,15 @@ const StudyApp: React.FC = () => {
             { open: menuPhase !== 'closed', close: () => { if (menuDetail) closeMenuDetail(); else setShowMenu(false); }, tag: 'dotMenu' },
             { open: lockPhase !== 'closed', close: closeLockDrawer, tag: 'lock' },
             { open: statsPhase !== 'closed', close: closeStatsDrawer, tag: 'stats' },
+            { open: bookMarksPhase !== 'closed', close: () => { if (bookMarksPhase !== 'closing') closeBookMarks(); }, tag: 'bookMarks' },
+            { open: shelfMarksPhase !== 'closed', close: () => { if (shelfMarksPhase !== 'closing') closeShelfMarks(); }, tag: 'shelfMarks' },
             { open: allNotesPhase !== 'closed', close: () => { setAllNotesPhase('closing'); setTimeout(() => setAllNotesPhase(p => p === 'closing' ? 'closed' : p), 240); }, tag: 'allNotes' },
             { open: assistPhase !== 'closed', close: () => { if (assistPhase !== 'closing') closeAssistSheet(); }, tag: 'assist' },
             { open: sheetPhase !== 'closed', close: () => { setSheetPhase('closing'); setTimeout(() => setSheetPhase(p => p === 'closing' ? 'closed' : p), 240); }, tag: 'sheet' },
             { open: readerMenuPhase !== 'closed', close: closeReaderMenu, tag: 'menu' },
+            { open: crossPageAnchor !== null, close: () => { setCrossPageAnchor(null); window.getSelection()?.removeAllRanges(); }, tag: 'crossPage' },
+            { open: convertingMark !== null, close: () => { setConvertingMark(null); setCommentingIdx(null); setCommentText(''); setSelectedText(''); setSelRange(null); }, tag: 'convertMark' },
+            { open: activeMarks.length > 0 && activeComments.length === 0, close: () => setActiveMarks([]), tag: 'activeMarks' },
             { open: showReplies, close: () => setShowReplies(false), tag: 'replies' },
         ];
         const topLayer = layers.find(l => l.open);
@@ -1057,11 +1161,12 @@ const StudyApp: React.FC = () => {
         const onPop = (e: PopStateEvent) => { topLayer.close(); };
         window.addEventListener('popstate', onPop);
         return () => { window.removeEventListener('popstate', onPop); };
-    }, [confirmBatchDelete, confirmDelete, lockPhase, menuDetail, menuPhase, panelDetail, panelPhase, restorePreview, showReplies, showSettings, statsPhase, allNotesPhase, assistPhase, sheetPhase, readerMenuPhase, uploading]);
+    }, [confirmBatchDelete, confirmDelete, lockPhase, menuDetail, menuPhase, panelDetail, panelPhase, restorePreview, showReplies, showSettings, statsPhase, allNotesPhase, bookMarksPhase, shelfMarksPhase, assistPhase, sheetPhase, readerMenuPhase, crossPageAnchor, convertingMark, activeMarks, activeComments, uploading]);
 
     // Real-time comment sync — low-priority update, no flash
     useEffect(() => { commentsRef.current = comments; }, [comments]);
     useEffect(() => { allCommentsRef.current = allComments; }, [allComments]);
+    useEffect(() => { allParasRef.current = allParas; }, [allParas]);
 
     const readingClock = useReadingClock(activeBook?.id || null,
         mode === 'reading' && !readingLoading && allParas.length > 0 && !showSettings && statsPhase === 'closed');
@@ -1181,9 +1286,17 @@ const StudyApp: React.FC = () => {
         setReturnPoint(prev => prev || { page, paraIdx: currentParaIdxRef.current ?? paragraphs[0]?.idx ?? null });
     };
 
+    const jumpToParagraph = (paraIdx: number, charOffset = 0) => {
+        if (!canJumpToPara(paraIdx)) return;
+        const pg = findPageForParaIdx(paraIdx, totalPages, charOffset);
+        if (pg >= 0) setPage(pg + 1);
+    };
+
     const returnToReadingPosition = () => {
         if (!returnPoint) return;
+        skipProgressSaveRef.current = false;
         setActiveComments([]);
+        setActiveMarks([]);
         setShowReplies(false);
         setShowBar(false);
         const targetPage = returnPoint.paraIdx != null ? findPageForParaIdx(returnPoint.paraIdx) : -1;
@@ -1238,27 +1351,75 @@ const StudyApp: React.FC = () => {
             const endEl = findPara(range.endContainer);
             if (!startEl || !endEl) { setFloatingBar(null); return; }
 
-            const startPara = parseInt((startEl as any).dataset.paraIdx);
-            const endPara = parseInt((endEl as any).dataset.paraIdx);
-            const text = sel.toString().trim();
+            const startPara = parseInt((startEl as any).dataset.paraIdx, 10);
+            const endPara = parseInt((endEl as any).dataset.paraIdx, 10);
+            if (!Number.isFinite(startPara) || !Number.isFinite(endPara)) { setFloatingBar(null); return; }
             try {
+                const startBase = parseInt((startEl as any).dataset.fragStart || '0', 10);
+                const endBase = parseInt((endEl as any).dataset.fragStart || '0', 10);
                 const pre1 = document.createRange();
                 pre1.selectNodeContents(startEl);
                 pre1.setEnd(range.startContainer, range.startOffset);
-                const startBase = parseInt((startEl as any).dataset.fragStart || '0');
-                const endBase = parseInt((endEl as any).dataset.fragStart || '0');
-                const startOff = startBase + pre1.toString().length;
+                const rawStart = startBase + pre1.toString().length;
 
-                let endOff: number;
-                if (startPara === endPara) {
-                    endOff = startOff + text.length;
-                } else {
-                    const pre2 = document.createRange();
-                    pre2.selectNodeContents(endEl);
-                    pre2.setEnd(range.endContainer, range.endOffset);
-                    endOff = endBase + pre2.toString().length;
+                const pre2 = document.createRange();
+                pre2.selectNodeContents(endEl);
+                pre2.setEnd(range.endContainer, range.endOffset);
+                const rawEnd = endBase + pre2.toString().length;
+
+                const paras = allParasRef.current;
+                const isImgPara = (s: string) => /^\[IMG:[^\]]+\]$/.test(stripHeading(s));
+                const paraText = (idx: number, fallbackEl?: HTMLElement) => {
+                    const p = paras.find(x => x.idx === idx);
+                    return p ? stripHeading(p.content) : (fallbackEl?.textContent || '');
+                };
+
+                const anchor = crossPageAnchorRef.current;
+                if (anchor && anchor.bookId === activeBookIdRef.current && anchor.loadSeq === openRequest.current) {
+                    const p2EndPara = startPara === endPara ? startPara : Math.max(startPara, endPara);
+                    const p2End = startPara === endPara
+                        ? Math.max(rawStart, rawEnd)
+                        : (startPara < endPara ? rawEnd : rawStart);
+                    const merged = mergeCrossPageSelection(anchor, { endPara: p2EndPara, end: p2End }, paras);
+                    setFloatingBar(merged);
+                    return;
                 }
-                setFloatingBar({ startPara, endPara, text, start: startOff, end: endOff });
+
+                if (startPara === endPara) {
+                    const full = paraText(startPara, startEl);
+                    if (isImgPara(full)) { setFloatingBar(null); return; }
+                    const hasFull = paras.some(x => x.idx === startPara);
+                    const lo = hasFull ? Math.max(0, Math.min(rawStart, rawEnd)) : Math.max(0, Math.min(rawStart, rawEnd) - startBase);
+                    const hi = hasFull ? Math.min(full.length, Math.max(rawStart, rawEnd)) : Math.min(full.length, Math.max(rawStart, rawEnd) - startBase);
+                    let s = lo, e = hi;
+                    while (s < e && /\s/.test(full[s])) s++;
+                    while (e > s && /\s/.test(full[e - 1])) e--;
+                    if (s >= e) { setFloatingBar(null); return; }
+                    const text = full.slice(s, e);
+                    const offsetBase = hasFull ? 0 : startBase;
+                    const tooLong = text.length > MAX_SELECTION_UTF16;
+                    setFloatingBar({ startPara, endPara: startPara, text, start: s + offsetBase, end: e + offsetBase, tooLong });
+                } else {
+                    const forward = startPara < endPara;
+                    const pA = forward ? startPara : endPara;
+                    const pB = forward ? endPara : startPara;
+                    const elA = forward ? startEl : endEl;
+                    const elB = forward ? endEl : startEl;
+                    const fullA = paraText(pA, elA);
+                    const fullB = paraText(pB, elB);
+                    let s = Math.max(0, Math.min(fullA.length, forward ? rawStart : rawEnd));
+                    let e = Math.max(0, Math.min(fullB.length, forward ? rawEnd : rawStart));
+                    while (s < fullA.length && /\s/.test(fullA[s])) s++;
+                    while (e > 0 && /\s/.test(fullB[e - 1])) e--;
+                    const midParas = paras.filter(x => x.idx > pA && x.idx < pB).sort((a, b) => a.idx - b.idx);
+                    const hasHiddenGap = hasParagraphGap(pA, pB, paras);
+                    const spansImage = isImgPara(fullA) || isImgPara(fullB) || midParas.some(x => isImgPara(x.content));
+                    const mids = midParas.filter(x => !isImgPara(x.content)).map(x => stripHeading(x.content));
+                    const text = [fullA.slice(s), ...mids, fullB.slice(0, e)].join('\n');
+                    if (!text.trim() || s >= fullA.length || e <= 0) { setFloatingBar(null); return; }
+                    const tooLong = (pB - pA + 1) > MAX_SELECTION_PARAS || text.length > MAX_SELECTION_UTF16;
+                    setFloatingBar({ startPara: pA, endPara: pB, text, start: s, end: e, spansImage, hasHiddenGap, tooLong });
+                }
             } catch { setFloatingBar(null); }
         };
         document.addEventListener('selectionchange', handler);
@@ -1394,18 +1555,28 @@ const StudyApp: React.FC = () => {
     const closeStatsDrawer = () => { setStatsPhase('closing'); setTimeout(() => setStatsPhase(p => p === 'closing' ? 'closed' : p), 240); };
 
     const openRequest = useRef(0);
-    const openBook = async (book: Book) => {
+    const openBook = async (book: Book, jumpTarget?: { paraIdx: number; charOffset?: number }) => {
         const requestId = ++openRequest.current;
+        const origPara = book.current_paragraph_idx ?? 0;
+        const targetPara = jumpTarget ? jumpTarget.paraIdx : origPara;
+        const targetOffset = jumpTarget ? (jumpTarget.charOffset ?? 0) : (book.current_paragraph_offset ?? 0);
+        skipProgressSaveRef.current = !!jumpTarget;
+        pendingReturnParaRef.current = jumpTarget ? origPara : null;
+        setReturnPoint(null); setCrossPageAnchor(null);
         window.dispatchEvent(new Event('coread-pause'));
         api.touchBookOpen(book.id).catch(() => {});
         setActiveBook(book); setMode('reading');
         setReadingLoading(true);
         setPage(1); setTotalPages(1); setPageBreaks([{ paraIndex: 0, offset: 0 }]); setPageFragments([]); setPaginateProgress(null);
         setParagraphs([]); setComments([]); setAllParas([]); setAllComments([]);
+        setBookHighlights([]); setActiveMarks([]); setConvertingMark(null); setBookMarksPhase('closed');
         currentParaIdxRef.current = null;
         anchorPosRef.current = null;
         savedParaOffsetRef.current = 0;
         provisionalRangeRef.current = null;
+        api.fetchBookHighlights(book.id)
+            .then(d => { if (requestId === openRequest.current && Array.isArray(d?.highlights)) setBookHighlights(d.highlights); })
+            .catch(() => {});
         try {
             const totalParas = Math.max(1, book.total_paragraphs || 0);
             const paraCacheKey = `paras-v1-${book.id}`;
@@ -1428,8 +1599,8 @@ const StudyApp: React.FC = () => {
                         if (!cachedComments && comments.length) cacheComments(book.id, comments);
                         setAllComments(comments);
                         setComments(comments);
-                        savedParaIdxRef.current = book.current_paragraph_idx ?? 0;
-                        savedParaOffsetRef.current = book.current_paragraph_offset ?? 0;
+                        savedParaIdxRef.current = targetPara;
+                        savedParaOffsetRef.current = targetOffset;
                         cacheHit = true;
                     }
                 }
@@ -1463,8 +1634,8 @@ const StudyApp: React.FC = () => {
                 setAllParas(filtered);
                 setAllComments(fetchedComments);
                 setComments(fetchedComments);
-                savedParaIdxRef.current = book.current_paragraph_idx ?? 0;
-                savedParaOffsetRef.current = book.current_paragraph_offset ?? 0;
+                savedParaIdxRef.current = targetPara;
+                savedParaOffsetRef.current = targetOffset;
                 // 有内容时loading由分页effect跳页完成后关闭——这里提前关会先露出第1页再跳（闪烁）
                 if (filtered.length === 0) setReadingLoading(false);
                 idbSetParas(paraCacheKey, JSON.stringify({ paragraphs: filtered, totalParas })).catch(() => {});
@@ -1673,7 +1844,16 @@ const StudyApp: React.FC = () => {
                             syncPagination(cachedBreaks);
                             if (!suppressPageJumpRef.current) {
                                 const targetPage = pageOf(cachedBreaks, anchorPos0);
-                                setPage(Math.max(1, Math.min(cachedBreaks.length, targetPage + 1)));
+                                const landingPage = Math.max(1, Math.min(cachedBreaks.length, targetPage + 1));
+                                setPage(landingPage);
+                                if (pendingReturnParaRef.current !== null) {
+                                    const origPara = pendingReturnParaRef.current;
+                                    pendingReturnParaRef.current = null;
+                                    const origPage = Math.max(1, Math.min(cachedBreaks.length, pageOf(cachedBreaks, { idx: origPara, off: 0 }) + 1));
+                                    const norm = (pg: number) => spread && pg > 1 && pg % 2 === 0 ? pg - 1 : pg;
+                                    if (norm(origPage) !== norm(landingPage)) setReturnPoint({ page: norm(origPage), paraIdx: origPara });
+                                    else skipProgressSaveRef.current = false;
+                                }
                             }
                             repaginatingRef.current = false;
                             savedParaIdxRef.current = null;
@@ -1906,7 +2086,16 @@ const StudyApp: React.FC = () => {
                     ? { idx: savedParaIdxRef.current, off: savedParaOffsetRef.current }
                     : turned ? (anchorPosRef.current ?? { idx: live!, off: 0 }) : anchorPos0;
                 const targetPage = pageOf(breaks, anchor);
-                setPage(Math.max(1, Math.min(breaks.length, targetPage + 1)));
+                const landingPage = Math.max(1, Math.min(breaks.length, targetPage + 1));
+                setPage(landingPage);
+                if (pendingReturnParaRef.current !== null) {
+                    const origPara = pendingReturnParaRef.current;
+                    pendingReturnParaRef.current = null;
+                    const origPage = Math.max(1, Math.min(breaks.length, pageOf(breaks, { idx: origPara, off: 0 }) + 1));
+                    const norm = (pg: number) => spread && pg > 1 && pg % 2 === 0 ? pg - 1 : pg;
+                    if (norm(origPage) !== norm(landingPage)) setReturnPoint({ page: norm(origPage), paraIdx: origPara });
+                    else skipProgressSaveRef.current = false;
+                }
             }
             repaginatingRef.current = false;
             setPageBreaks(breaks);
@@ -2011,26 +2200,55 @@ const StudyApp: React.FC = () => {
         } else {
             currentParaIdxRef.current = null;
         }
-        // 进度存锚点：转屏后页首变了，读到的位置没变；新书分页落地前（savedParaIdxRef 还在）不存，免得把进度冲成第1页
-        if (activeBook && visibleParas.length > 0 && savedParaIdxRef.current === null) {
+        // 进度存锚点：转屏后页首变了，读到的位置没变；新书分页落地前（savedParaIdxRef 还在）或跨书跳摘抄预览中不存，免得覆盖原进度
+        if (activeBook && visibleParas.length > 0 && savedParaIdxRef.current === null && !skipProgressSaveRef.current) {
             const pos = anchorPosRef.current ?? (firstFrag ? { idx: allParas[firstFrag.sourceIdx].idx, off: firstFrag.startOffset } : { idx: visibleParas[0].idx, off: 0 });
             api.updateBookProgress(activeBook.id, pos.idx, pos.off).catch(() => {});
         }
     }, [page, pageBreaks, allParas, allComments, activeBook?.id, spread]);
 
     const autoFinishRef = useRef<number | null>(null);
-    const goPage = (delta: number) => {
+    const goPage = (delta: number, preserveCrossPage = false) => {
         if (!activeBook) return;
         let next = Math.max(1, Math.min(totalPages, page + delta * (spread ? 2 : 1)));
         if (spread && next % 2 === 0) next -= 1;
         if (next !== page) {
-            setActiveComments([]); setCommentingIdx(null); setSelRange(null); setFloatingBar(null);
+            skipProgressSaveRef.current = false;
+            setActiveComments([]); setActiveMarks([]); setCommentingIdx(null); setSelRange(null); setFloatingBar(null);
+            if (!preserveCrossPage && crossPageAnchorRef.current && shouldCancelCrossPageOnTurn(crossPageAnchorRef.current.fromPage, next, spread)) {
+                setCrossPageAnchor(null);
+            }
             setPage(next);
             if (next + (spread ? 1 : 0) >= totalPages && totalPages > 1 && autoFinishRef.current !== activeBook.id) {
                 autoFinishRef.current = activeBook.id;
                 api.markBookFinished(activeBook.id, localDateString()).catch(() => {});
             }
         }
+    };
+
+    // 任意跳页（翻页、目录跳转、进度恢复）只要回到发起页或超出 2 页即自动取消续选，避免跨多页误拼
+    useEffect(() => {
+        if (crossPageAnchor && shouldCancelCrossPageOnTurn(crossPageAnchor.fromPage, page, spread)) {
+            setCrossPageAnchor(null);
+        }
+    }, [page, spread, crossPageAnchor]);
+
+    const startCrossPageContinue = () => {
+        if (!activeBook || !floatingBar) return;
+        const existing = crossPageAnchorRef.current;
+        if (!existing || existing.bookId !== activeBook.id || existing.loadSeq !== openRequest.current) {
+            setCrossPageAnchor({
+                bookId: activeBook.id,
+                loadSeq: openRequest.current,
+                startPara: floatingBar.startPara,
+                start: floatingBar.start,
+                previewStart: formatAnchorPreview(floatingBar.text, 7),
+                fromPage: page,
+            });
+        }
+        window.getSelection()?.removeAllRanges();
+        setFloatingBar(null);
+        goPage(1, true);
     };
 
     const stepLine = (delta: 1 | -1) => {
@@ -2144,43 +2362,158 @@ const StudyApp: React.FC = () => {
     const startAnnotation = () => {
         replyPageRef.current = page;
         if (!floatingBar) return;
+        if (floatingBar.hasHiddenGap) {
+            toast('这句跨了插图／封面，分开选');
+            setFloatingBar(null); setCrossPageAnchor(null); window.getSelection()?.removeAllRanges();
+            return;
+        }
+        if (floatingBar.tooLong) {
+            toast('选区过长，请分段选择');
+            setFloatingBar(null); setCrossPageAnchor(null); window.getSelection()?.removeAllRanges();
+            return;
+        }
+        setConvertingMark(null);
+        setActiveMarks([]);
         setSelRange({ startPara: floatingBar.startPara, endPara: floatingBar.endPara, start: floatingBar.start, end: floatingBar.end });
         setSelectedText(floatingBar.text);
         setCommentingIdx(floatingBar.startPara);
         setFloatingBar(null);
+        setCrossPageAnchor(null);
         window.getSelection()?.removeAllRanges();
+    };
+
+    const handleQuickHighlight = async () => {
+        if (!activeBook || !floatingBar || highlightSubmittingRef.current) return;
+        const bar = floatingBar;
+        if (bar.hasHiddenGap) { toast('这句跨了插图／封面，分开选'); setFloatingBar(null); setCrossPageAnchor(null); window.getSelection()?.removeAllRanges(); return; }
+        if (bar.tooLong) { toast('选区过长，请分段选择'); setFloatingBar(null); setCrossPageAnchor(null); window.getSelection()?.removeAllRanges(); return; }
+        if (bar.spansImage) { toast('选区包含插图，不能跨图划线'); return; }
+        const targetBookId = activeBook.id;
+        const loadSeq = openRequest.current;
+        setFloatingBar(null);
+        setCrossPageAnchor(null);
+        setActiveMarks([]);
+        window.getSelection()?.removeAllRanges();
+        highlightSubmittingRef.current = true;
+        try {
+            const payload: {
+                paragraph_idx: number; sel_start_idx: number; sel_end_idx: number;
+                sel_end_para_idx?: number; selected_text: string;
+            } = {
+                paragraph_idx: bar.startPara,
+                sel_start_idx: bar.start,
+                sel_end_idx: bar.end,
+                selected_text: bar.text,
+            };
+            if (bar.endPara !== bar.startPara) payload.sel_end_para_idx = bar.endPara;
+            const res = await api.addBookHighlight(targetBookId, payload);
+            if (loadSeq === openRequest.current && res?.highlight) {
+                setBookHighlights(prev => {
+                    const next = prev.filter(x => x.id !== res.highlight.id);
+                    next.push(res.highlight);
+                    next.sort((a, b) => a.paragraph_idx - b.paragraph_idx || a.sel_start_idx - b.sel_start_idx || a.id - b.id);
+                    return next;
+                });
+            }
+            if (loadSeq === openRequest.current && res && res.created === false) toast('这句已经划过了');
+        } catch (e: any) {
+            if (loadSeq === openRequest.current) toast(fmtHighlightErr(e, '划线失败'));
+        } finally {
+            highlightSubmittingRef.current = false;
+        }
+    };
+
+    const startConvertMarkToComment = (m: BookHighlight) => {
+        replyPageRef.current = page;
+        setActiveMarks([]);
+        setActiveComments([]);
+        setReplyingTo(null);
+        setCommentText('');
+        setSelectedText(m.selected_text || '');
+        setSelRange({
+            startPara: m.paragraph_idx,
+            endPara: m.sel_end_para_idx ?? m.paragraph_idx,
+            start: m.sel_start_idx,
+            end: m.sel_end_idx,
+        });
+        setCommentingIdx(m.paragraph_idx);
+        setConvertingMark(canEditHighlight(m) ? m : null);
+    };
+
+    const handleDeleteHighlight = async (m: BookHighlight) => {
+        const targetBookId = m.book_id || activeBook?.id;
+        if (!targetBookId) return;
+        const loadSeq = openRequest.current;
+        try {
+            await api.deleteBookHighlight(targetBookId, m.id);
+            if (loadSeq === openRequest.current) {
+                setBookHighlights(prev => prev.filter(x => x.id !== m.id));
+                setActiveMarks(prev => prev.filter(x => x.id !== m.id));
+            }
+            setShelfMarks(prev => prev.filter(x => x.id !== m.id));
+        } catch (e: any) {
+            toast(fmtHighlightErr(e, '删除划线失败'));
+        }
     };
 
     const handleAddComment = async () => {
         if (!activeBook || commentingIdx === null || !commentText.trim() || commentSubmittingRef.current) return;
+        const loadSeq = openRequest.current;
         commentSubmittingRef.current = true;
         try {
-            const result = await api.addBookComment(activeBook.id, {
-                paragraph_idx: commentingIdx, content: commentText.trim(), from_who: humanName,
-                selected_text: selectedText || undefined,
-                sel_start_idx: selRange ? selRange.start : undefined,
-                sel_end_idx: selRange ? selRange.end : undefined,
-                sel_end_para_idx: selRange && selRange.endPara !== selRange.startPara ? selRange.endPara : undefined,
-                reply_to: replyingTo?.id || undefined,
-            } as any);
-            const newComment: Comment = {
-                id: result?.id ?? Date.now(), book_id: activeBook.id, paragraph_idx: commentingIdx,
-                sel_start_idx: selRange?.start ?? null, sel_end_idx: selRange?.end ?? null,
-                sel_end_para_idx: selRange && selRange.endPara !== selRange.startPara ? selRange.endPara : null,
-                selected_text: selectedText || null, from_who: humanName,
-                content: commentText.trim(), created_at: new Date().toISOString(), reply_to: replyingTo?.id ?? null,
-            };
+            let newComment: Comment;
+            if (convertingMark) {
+                const res = await api.convertHighlightToComment(activeBook.id, convertingMark.id, commentText.trim());
+                const cmt = res?.comment;
+                newComment = cmt ? {
+                    id: cmt.id, book_id: cmt.book_id ?? activeBook.id, paragraph_idx: cmt.paragraph_idx ?? convertingMark.paragraph_idx,
+                    sel_start_idx: cmt.sel_start_idx ?? convertingMark.sel_start_idx,
+                    sel_end_idx: cmt.sel_end_idx ?? convertingMark.sel_end_idx,
+                    sel_end_para_idx: cmt.sel_end_para_idx ?? convertingMark.sel_end_para_idx ?? null,
+                    selected_text: cmt.selected_text ?? convertingMark.selected_text ?? null,
+                    from_who: cmt.from_who || humanName,
+                    content: cmt.content ?? commentText.trim(),
+                    created_at: cmt.created_at || new Date().toISOString(),
+                    reply_to: cmt.reply_to ?? null,
+                } : {
+                    id: res?.id ?? convertingMark.id, book_id: activeBook.id, paragraph_idx: convertingMark.paragraph_idx,
+                    sel_start_idx: convertingMark.sel_start_idx, sel_end_idx: convertingMark.sel_end_idx,
+                    sel_end_para_idx: convertingMark.sel_end_para_idx ?? null,
+                    selected_text: convertingMark.selected_text || null, from_who: humanName,
+                    content: commentText.trim(), created_at: new Date().toISOString(), reply_to: null,
+                };
+                const removedId = convertingMark.id;
+                if (loadSeq === openRequest.current) setBookHighlights(prev => prev.filter(x => x.id !== removedId));
+                setShelfMarks(prev => prev.filter(x => x.id !== removedId));
+            } else {
+                const result = await api.addBookComment(activeBook.id, {
+                    paragraph_idx: commentingIdx, content: commentText.trim(), from_who: humanName,
+                    selected_text: selectedText || undefined,
+                    sel_start_idx: selRange ? selRange.start : undefined,
+                    sel_end_idx: selRange ? selRange.end : undefined,
+                    sel_end_para_idx: selRange && selRange.endPara !== selRange.startPara ? selRange.endPara : undefined,
+                    reply_to: replyingTo?.id || undefined,
+                } as any);
+                newComment = {
+                    id: result?.id ?? Date.now(), book_id: activeBook.id, paragraph_idx: commentingIdx,
+                    sel_start_idx: selRange?.start ?? null, sel_end_idx: selRange?.end ?? null,
+                    sel_end_para_idx: selRange && selRange.endPara !== selRange.startPara ? selRange.endPara : null,
+                    selected_text: selectedText || null, from_who: humanName,
+                    content: commentText.trim(), created_at: new Date().toISOString(), reply_to: replyingTo?.id ?? null,
+                };
+            }
+            if (loadSeq !== openRequest.current) return;
             const pageToRestore = replyPageRef.current ?? page;
             replyPageRef.current = null;
             suppressPageJumpRef.current = true;
-            setCommentText(''); setSelectedText(''); setSelRange(null); setReplyingTo(null);
-            setActiveComments([]); setCommentingIdx(null);
-            setComments(prev => [...prev, newComment]);
+            setCommentText(''); setSelectedText(''); setSelRange(null); setReplyingTo(null); setConvertingMark(null);
+            setActiveComments([]); setActiveMarks([]); setCommentingIdx(null);
+            setComments(prev => [...prev.filter(x => x.id !== newComment.id), newComment]);
             const bookId = activeBook.id;
-            setAllComments(prev => { const u = [...prev, newComment]; cacheComments(bookId, u); return u; });
+            setAllComments(prev => { const u = [...prev.filter(x => x.id !== newComment.id), newComment]; cacheComments(bookId, u); return u; });
             setPage(pageToRestore);
             setTimeout(() => { suppressPageJumpRef.current = false; }, 500);
-        } catch (e: any) { toast(`批注失败: ${e.message}`); }
+        } catch (e: any) { toast(convertingMark ? fmtHighlightErr(e, '转批注失败') : `批注失败: ${e.message}`); }
         finally { commentSubmittingRef.current = false; }
     };
 
@@ -2195,9 +2528,31 @@ const StudyApp: React.FC = () => {
         } catch (e: any) { toast(`删除失败: ${e.message}`); }
     };
 
-    const handleExport = () => {
+    const saveBlobFile = (blob: Blob, fileName: string) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = fileName;
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+
+    const handleExport = async () => {
         if (!activeBook) return;
-        window.open(`${BASE}/v1/books/${activeBook.id}/export?format=epub`, '_blank');
+        const safeName = `${(activeBook.title || `book-${activeBook.id}`).replace(/[/\\:*?"<>|]/g, '_')}.epub`;
+        try {
+            const blob = await api.exportBook(activeBook.id, 'epub');
+            saveBlobFile(blob, safeName);
+        } catch (e: any) { toast(`导出失败: ${e?.message || '未知错误'}`); }
+    };
+
+    const handleExportHighlights = async (bookId?: number, bookTitle?: string) => {
+        const safeName = bookId != null
+            ? `${(bookTitle || `book-${bookId}`).replace(/[/\\:*?"<>|]/g, '_')}-摘抄.md`
+            : '共读室-摘抄本.md';
+        try {
+            const blob = await api.exportHighlightsMd(bookId, humanName);
+            saveBlobFile(blob, safeName);
+        } catch (e: any) { toast(fmtHighlightErr(e, '导出摘抄失败')); }
     };
 
     const handleDeleteBook = async (bookId: number) => {
@@ -2217,8 +2572,9 @@ const StudyApp: React.FC = () => {
         if (!activeBook) return;
         const targetIdx = chapter.idx ?? chapter.page;
         if (!canJumpToPara(targetIdx)) return;
+        skipProgressSaveRef.current = false;
         setTocPhase('closing'); setTimeout(() => { setShowToc(false); setTocPhase('closed'); }, 240);
-        setActiveComments([]); setCommentingIdx(null); setSelRange(null); setFloatingBar(null);
+        setActiveComments([]); setActiveMarks([]); setCommentingIdx(null); setSelRange(null); setFloatingBar(null); setCrossPageAnchor(null);
         const targetPage = findPageForParaIdx(targetIdx);
         if (targetPage >= 0) setPage(targetPage + 1);
     };
@@ -2301,16 +2657,22 @@ const StudyApp: React.FC = () => {
 
     const backToShelf = () => {
         ++openRequest.current;
+        skipProgressSaveRef.current = false;
+        pendingReturnParaRef.current = null;
         window.dispatchEvent(new Event('coread-pause'));
         setMode('shelf'); setActiveBook(null); setParagraphs([]); setComments([]);
-        setActiveComments([]); setSelRange(null); setFloatingBar(null); setShowToc(false); setTocChapters([]);
+        setActiveComments([]); setBookHighlights([]); setActiveMarks([]); setConvertingMark(null);
+        setSelRange(null); setFloatingBar(null); setCrossPageAnchor(null); setShowToc(false); setTocChapters([]); setBookMarksPhase('closed');
         setReturnPoint(null);
-        loadBooks();
         loadBooks();
     };
 
     const commentsForPara = (idx: number) => comments.filter(x => {
         if (x.sel_start_idx == null) return x.paragraph_idx === idx;
+        const endPara = x.sel_end_para_idx ?? x.paragraph_idx;
+        return x.paragraph_idx <= idx && idx <= endPara;
+    });
+    const highlightsForPara = (idx: number) => bookHighlights.filter(x => {
         const endPara = x.sel_end_para_idx ?? x.paragraph_idx;
         return x.paragraph_idx <= idx && idx <= endPara;
     });
@@ -2344,77 +2706,133 @@ const StudyApp: React.FC = () => {
         return { positioned, pieces };
     };
 
-    const highlightSpan = (key: string, h: Comment, paraIdx: number, positioned: Comment[], textLen: number, hStart: number, hEnd: number, showDot: boolean, children: React.ReactNode) => {
-        const { highlight: hlBg, color: dotColor, name } = author(h.from_who);
-        return (
-            <span key={key} title={name}
-                onClick={(e) => {
-                    if (window.getSelection()?.toString().trim()) return;
-                    e.stopPropagation();
-                    const overlapping = positioned.filter(x => {
-                        const xs = Math.max(x.sel_start_idx!, 0), xe = Math.min(x.sel_end_idx!, textLen);
-                        return xs < hEnd && xe > hStart;
-                    });
-                    const allReplies: Comment[] = [];
-                    const findReplies = (ids: number[]) => { const found = comments.filter(r => r.reply_to && ids.includes(r.reply_to)); if (found.length) { allReplies.push(...found); findReplies(found.map(f => f.id)); } };
-                    findReplies(overlapping.map(o => o.id));
-                    const withReplies = [...new Map([...overlapping, ...allReplies].map(x => [x.id, x])).values()];
-                    setActiveComments(prev => prev.length > 0 && prev[0]?.id === overlapping[0]?.id ? [] : withReplies);
-                }}
-                style={{
-                    backgroundImage: `linear-gradient(${hlBg}, ${hlBg})`,
+    const annotatedSpan = (
+        key: string,
+        notePiece: { from: number; to: number; h: Comment } | null,
+        marks: FragHighlight[],
+        positioned: Comment[],
+        textLen: number,
+        showDot: boolean,
+        waveCaps: PencilWaveCaps,
+        children: React.ReactNode,
+    ) => {
+        const hasNote = !!notePiece;
+        const hasMark = marks.length > 0;
+        const ink = notePiece ? author(notePiece.h.from_who) : null;
+        const waveStyle = hasMark ? getPencilWaveBorderStyle(readerNightMode, waveCaps) : null;
+        const bgStyle: React.CSSProperties = hasNote && hasMark
+            ? {
+                backgroundImage: `linear-gradient(${ink!.highlight}, ${ink!.highlight})`,
+                backgroundRepeat: 'no-repeat',
+                backgroundSize: '100% 62%',
+                backgroundPosition: '0 72%',
+                backgroundClip: 'padding-box',
+                borderRadius: 3,
+                padding: 0,
+                ...waveStyle,
+            }
+            : hasNote
+                ? {
+                    backgroundImage: `linear-gradient(${ink!.highlight}, ${ink!.highlight})`,
                     backgroundRepeat: 'no-repeat',
                     backgroundSize: '100% 62%',
                     backgroundPosition: '0 72%',
                     borderRadius: 3,
+                    padding: 0,
+                    boxDecorationBreak: 'clone',
+                    WebkitBoxDecorationBreak: 'clone',
+                }
+                : {
+                    padding: 0,
+                    ...waveStyle,
+                };
+        return (
+            <span key={key} title={ink?.name}
+                data-has-mark={hasMark ? '1' : undefined}
+                data-has-note={hasNote ? '1' : undefined}
+                data-wave-caps={hasMark ? waveCaps : undefined}
+                onClick={(e) => {
+                    if (window.getSelection()?.toString().trim()) return;
+                    e.stopPropagation();
+                    if (hasNote) {
+                        const hStart = notePiece!.from, hEnd = notePiece!.to;
+                        const overlapping = positioned.filter(x => {
+                            const xs = Math.max(x.sel_start_idx!, 0), xe = Math.min(x.sel_end_idx!, textLen);
+                            return xs < hEnd && xe > hStart;
+                        });
+                        const allReplies: Comment[] = [];
+                        const findReplies = (ids: number[]) => { const found = comments.filter(r => r.reply_to && ids.includes(r.reply_to)); if (found.length) { allReplies.push(...found); findReplies(found.map(f => f.id)); } };
+                        findReplies(overlapping.map(o => o.id));
+                        const withReplies = [...new Map([...overlapping, ...allReplies].map(x => [x.id, x])).values()];
+                        const closing = activeComments.length > 0 && activeComments[0]?.id === overlapping[0]?.id;
+                        setActiveComments(closing ? [] : withReplies);
+                        setActiveMarks(closing ? [] : marks);
+                    } else if (hasMark) {
+                        setActiveComments([]);
+                        setActiveMarks(prev => prev.length > 0 && prev[0]?.id === marks[0]?.id ? [] : marks);
+                    }
+                }}
+                style={{
                     position: 'relative',
                     cursor: 'pointer',
                     textDecorationLine: 'none',
-                    padding: 0,
                     lineHeight: 'inherit',
-                    boxDecorationBreak: 'clone',
-                    WebkitBoxDecorationBreak: 'clone',
+                    ...bgStyle,
                 } as React.CSSProperties}>
-                {showDot && <span style={{ position: 'absolute', top: -2, left: -2, width: 7, height: 7, borderRadius: '50%', background: dotColor, boxShadow: `0 0 3px ${dotColor}60`, pointerEvents: 'none' }} />}
+                {showDot && ink && <span style={{ position: 'absolute', top: -2, left: -2, width: 7, height: 7, borderRadius: '50%', background: ink.color, boxShadow: `0 0 3px ${ink.color}60`, pointerEvents: 'none' }} />}
                 {children}
             </span>
         );
     };
 
-    const renderHighlighted = (text: string, paraIdx: number, highlights: Comment[]) => {
+    const renderHighlighted = (text: string, paraIdx: number, highlights: Comment[], marks: FragHighlight[] = [], fragStart = 0) => {
         const { positioned, pieces } = highlightPieces(text, highlights);
-        if (pieces.length === 0) return text;
-        const parts: React.ReactNode[] = [];
-        let lastEnd = 0;
-        for (const { from, to, h } of pieces) {
-            if (from > lastEnd) parts.push(<React.Fragment key={`t${paraIdx}-${lastEnd}`}>{text.slice(lastEnd, from)}</React.Fragment>);
-            parts.push(highlightSpan(`h${h.id}-${paraIdx}`, h, paraIdx, positioned, text.length, from, to, h.paragraph_idx === paraIdx, text.slice(from, to)));
-            lastEnd = to;
-        }
-        if (lastEnd < text.length) parts.push(<React.Fragment key={`t${paraIdx}-${lastEnd}`}>{text.slice(lastEnd)}</React.Fragment>);
-        return <>{parts}</>;
+        if (pieces.length === 0 && marks.length === 0) return text;
+        const runs = splitAnnotatedRuns(text.length, pieces, marks);
+        const dotShown = new Set<number>();
+        return (
+            <>
+                {runs.map(r => {
+                    const seg = text.slice(r.from, r.to);
+                    if (!r.notePiece && r.marks.length === 0) {
+                        return <React.Fragment key={`t${paraIdx}-${r.from}`}>{seg}</React.Fragment>;
+                    }
+                    let showDot = false;
+                    if (r.notePiece && !dotShown.has(r.notePiece.h.id)) {
+                        dotShown.add(r.notePiece.h.id);
+                        showDot = r.notePiece.h.paragraph_idx === paraIdx;
+                    }
+                    const caps = r.marks.length ? resolvePencilWaveCaps(paraIdx, fragStart + r.from, fragStart + r.to, r.marks) : 'none';
+                    return annotatedSpan(`a${paraIdx}-${r.from}-${r.to}`, r.notePiece, r.marks, positioned, text.length, showDot, caps, seg);
+                })}
+            </>
+        );
     };
 
-    // 辅助阅读渲染：外层是词 span（结构与 appendAssistNodes 一致），高亮切进词里面，空隙只用 margin，不往文本里加字符
-    const renderAssistText = (fullText: string, fragStart: number, fragEnd: number, fs: number, paraIdx: number, highlights: Comment[]) => {
+    // 辅助阅读渲染：外层是词 span（结构与 appendAssistNodes 一致），高亮和铅笔划线切进词里面，空隙只用 margin，不往文本里加字符
+    const renderAssistText = (fullText: string, fragStart: number, fragEnd: number, fs: number, paraIdx: number, highlights: Comment[], marks: FragHighlight[] = []) => {
         const text = fullText.slice(fragStart, fragEnd);
         const { positioned, pieces } = highlightPieces(text, highlights);
         const dotShown = new Set<number>();
         const out: React.ReactNode[] = [];
         for (const t of placeTokens(tokensFor(fullText), fragStart, fragEnd)) {
             const ts = t.start - fragStart, te = ts + t.text.length;
+            const runs = splitAnnotatedRuns(text.length, pieces, marks, ts, te);
             const inner: React.ReactNode[] = [];
-            let cur = ts;
-            for (const p of pieces) {
-                if (p.to <= cur || p.from >= te) continue;
-                const a = Math.max(p.from, cur), b = Math.min(p.to, te);
-                if (a > cur) inner.push(text.slice(cur, a));
-                const first = !dotShown.has(p.h.id);
-                dotShown.add(p.h.id);
-                inner.push(highlightSpan(`h${p.h.id}-${paraIdx}-${a}`, p.h, paraIdx, positioned, text.length, p.from, p.to, first && p.h.paragraph_idx === paraIdx, text.slice(a, b)));
-                cur = b;
+            for (const r of runs) {
+                const seg = text.slice(r.from, r.to);
+                if (!r.notePiece && r.marks.length === 0) {
+                    inner.push(seg);
+                    continue;
+                }
+                let showDot = false;
+                if (r.notePiece && !dotShown.has(r.notePiece.h.id)) {
+                    dotShown.add(r.notePiece.h.id);
+                    showDot = r.notePiece.h.paragraph_idx === paraIdx;
+                }
+                const caps = r.marks.length ? resolvePencilWaveCaps(paraIdx, fragStart + r.from, fragStart + r.to, r.marks) : 'none';
+                inner.push(annotatedSpan(`a${paraIdx}-${r.from}-${r.to}`, r.notePiece, r.marks, positioned, text.length, showDot, caps, seg));
             }
-            if (cur < te) inner.push(text.slice(cur, te));
             const st = tokenStyle(t.kind, t.text, assistOpts, fs * 0.3, t.gapAfter, readerNightMode);
             const children = inner.length === 1 && typeof inner[0] === 'string' ? inner[0] : inner;
             out.push(st ? <span key={ts} style={st as React.CSSProperties}>{children}</span> : <React.Fragment key={ts}>{children}</React.Fragment>);
@@ -2454,7 +2872,7 @@ const StudyApp: React.FC = () => {
                 border: '1px solid rgba(255,255,255,0.82)',
             }}>
                 <div style={{ fontSize: 15, fontWeight: 700, color: INK, letterSpacing: '-0.01em' }}>{title}</div>
-                {desc && <div style={{ fontSize: 12, color: INK2, marginTop: 6, lineHeight: 1.6 }}>{desc}</div>}
+                {desc && <div style={{ fontSize: 12, color: INK2, marginTop: 6, lineHeight: 1.6, whiteSpace: 'pre-line' }}>{desc}</div>}
                 <div style={{ display: 'flex', gap: 10, marginTop: 16 }}>
                     <button onClick={onCancel} style={{ flex: 1, padding: '10px 0', borderRadius: 14, border: '1px solid rgba(60,55,45,0.15)', background: 'rgba(255,255,255,0.55)', fontSize: 13, color: INK2, cursor: 'pointer' }}>取消</button>
                     <button onClick={onConfirm} style={{ flex: 1, padding: '10px 0', borderRadius: 14, border: 'none', background: INK, fontSize: 13, color: '#fff', fontWeight: 600, cursor: 'pointer' }}>{confirmText}</button>
@@ -2500,7 +2918,17 @@ const StudyApp: React.FC = () => {
                                         else if (endPara === frag.idx) { s = frag.startOffset; }
                                         else { s = frag.startOffset; e = frag.endOffset; }
                                         return { ...h, sel_start_idx: s - frag.startOffset, sel_end_idx: e - frag.startOffset };
-                                    }).filter(h => h.sel_end_idx! > 0 && h.sel_start_idx! < frag.content.length);
+                                    }).filter(h => h.sel_end_idx! > 0 && h.sel_start_idx! < frag.content.length && h.sel_start_idx! < h.sel_end_idx!);
+
+                                    const inlineMarks: FragHighlight[] = highlightsForPara(frag.idx).map(m => {
+                                        const endPara = m.sel_end_para_idx ?? m.paragraph_idx;
+                                        let s = m.sel_start_idx, e = m.sel_end_idx;
+                                        if (m.paragraph_idx === frag.idx && endPara === frag.idx) { /* single para */ }
+                                        else if (m.paragraph_idx === frag.idx) { e = frag.endOffset; }
+                                        else if (endPara === frag.idx) { s = frag.startOffset; }
+                                        else { s = frag.startOffset; e = frag.endOffset; }
+                                        return { ...m, _origStart: m.sel_start_idx, _origEnd: m.sel_end_idx, sel_start_idx: s - frag.startOffset, sel_end_idx: e - frag.startOffset };
+                                    }).filter(m => m.sel_end_idx > 0 && m.sel_start_idx < frag.content.length && m.sel_start_idx < m.sel_end_idx);
 
                                     const blockComments = commentsForPara(frag.idx).filter(x => (x.sel_start_idx == null || x.sel_end_idx == null) && x.paragraph_idx === frag.idx && !frag.isPartialStart && !x.reply_to);
 
@@ -2527,8 +2955,8 @@ const StudyApp: React.FC = () => {
                                                 userSelect: 'text', WebkitUserSelect: 'text', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word',
                                             } as any}>
                                                 {frag.content && assistFor(paraText)
-                                                    ? renderAssistText(paraText, frag.startOffset, frag.endOffset, paraFs, frag.idx, inlineComments)
-                                                    : renderHighlighted(decodeEntities(frag.content), frag.idx, inlineComments)}
+                                                    ? renderAssistText(paraText, frag.startOffset, frag.endOffset, paraFs, frag.idx, inlineComments, inlineMarks)
+                                                    : renderHighlighted(decodeEntities(frag.content), frag.idx, inlineComments, inlineMarks, frag.startOffset)}
                                             </div>
 
                                             {blockComments.length > 0 && (
@@ -2713,12 +3141,6 @@ const StudyApp: React.FC = () => {
                                                     )}
                                                 </div>
                                             </button>
-                                            {!editMode && (
-                                                <button onClick={(e) => { e.stopPropagation(); setConfirmDelete(book.id); }}
-                                                    style={{ position: 'absolute', top: 4, left: 8, width: 20, height: 20, borderRadius: '50%', background: 'rgba(0,0,0,0.4)', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                                    <span style={{ color: 'white', fontSize: 12, lineHeight: 1 }}>×</span>
-                                                </button>
-                                            )}
                                         </div>
                                     );
                                 })}
@@ -2813,17 +3235,106 @@ const StudyApp: React.FC = () => {
                 })()}
             </div>
 
-            {/* Floating annotation bar — appears when text is selected */}
-            {floatingBar && mode === 'reading' && commentingIdx === null && (
+            {/* Cross-page selection continuation banner */}
+            {crossPageAnchor && mode === 'reading' && commentingIdx === null && (
                 <div className="cr-pop-sm-c" style={{
-                    position: 'absolute', bottom: 20, left: '50%', transform: 'translateX(-50%)',
-                    background: readerNightMode ? '#ebe8e1' : INK, borderRadius: 20, padding: '10px 24px',
-                    boxShadow: readerNightMode ? '0 4px 20px rgba(0,0,0,0.3)' : '0 4px 20px rgba(0,0,0,0.15)', zIndex: 25, cursor: 'pointer',
-                }}
-                    onPointerDown={(e) => { e.preventDefault(); startAnnotation(); }}>
-                    <span style={{ color: readerNightMode ? '#222' : '#fff', fontSize: 13, fontWeight: 600 }}>添加批注</span>
+                    position: 'absolute', bottom: floatingBar ? 82 : 34, left: '50%', transform: 'translateX(-50%)',
+                    maxWidth: 'calc(100% - 28px)',
+                    background: readerNightMode ? 'rgba(44,44,44,0.92)' : 'rgba(255,252,243,0.94)',
+                    border: readerNightMode ? '1px solid rgba(255,255,255,0.14)' : '1px solid rgba(60,55,45,0.14)',
+                    backdropFilter: 'blur(14px)', WebkitBackdropFilter: 'blur(14px)' as any,
+                    borderRadius: 999, padding: '6px 10px 6px 13px',
+                    boxShadow: readerNightMode ? '0 4px 16px rgba(0,0,0,0.36)' : '0 4px 16px rgba(50,44,32,0.10)',
+                    zIndex: 24, display: 'inline-flex', alignItems: 'center', gap: 8,
+                    fontSize: 12, color: readerNightMode ? '#ddd7cd' : '#4a453d', whiteSpace: 'nowrap',
+                }}>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {(() => {
+                            const gap = crossPageGapLabel(crossPageAnchor.fromPage, page, spread);
+                            const gapPrefix = gap ? `${gap} · ` : '';
+                            return floatingBar
+                                ? `${gapPrefix}已接上页「${crossPageAnchor.previewStart}」`
+                                : `${gapPrefix}续选「${crossPageAnchor.previewStart}」· 请选到句尾`;
+                        })()}
+                    </span>
+                    <button type="button"
+                        onPointerDown={(e) => e.preventDefault()} onClick={(e) => { e.stopPropagation(); setCrossPageAnchor(null); setFloatingBar(null); window.getSelection()?.removeAllRanges(); }}
+                        style={{
+                            background: readerNightMode ? 'rgba(255,255,255,0.12)' : 'rgba(60,55,45,0.08)',
+                            border: 'none', borderRadius: 999, padding: '2px 9px', cursor: 'pointer',
+                            color: readerNightMode ? '#ebe6dd' : '#575148', fontSize: 11.5, fontWeight: 600, flexShrink: 0,
+                        }}>
+                        取消
+                    </button>
                 </div>
             )}
+
+            {/* Floating annotation bar — appears when text is selected: 划线｜批注（触页尾时追加｜接着下一页） */}
+            {floatingBar && mode === 'reading' && commentingIdx === null && (() => {
+                const hasNextPage = page + (spread ? 1 : 0) < totalPages;
+                const tailFrags = spread && pageFragmentsRight.length > 0 ? pageFragmentsRight : pageFragments;
+                const canContinueNext = isSelectionAtPageEnd(floatingBar, tailFrags, hasNextPage);
+                const btnPad = canContinueNext ? '6px 12px' : '6px 15px';
+                const sepBg = readerNightMode ? 'rgba(34,34,34,0.22)' : 'rgba(255,255,255,0.24)';
+                const btnColor = readerNightMode ? '#222' : '#fff';
+                return (
+                    <div className="cr-pop-sm-c" data-floating-capsule="1" onClick={(e) => e.stopPropagation()} style={{
+                        position: 'absolute', bottom: 34, left: '50%', transform: 'translateX(-50%)',
+                        background: readerNightMode ? '#ebe8e1' : INK, borderRadius: 20, padding: '4px 6px',
+                        boxShadow: readerNightMode ? '0 4px 20px rgba(0,0,0,0.3)' : '0 4px 20px rgba(0,0,0,0.15)', zIndex: 25,
+                        display: 'inline-flex', alignItems: 'center', maxWidth: 'calc(100% - 20px)',
+                    }}>
+                        {!floatingBar.spansImage && (
+                            <>
+                                <button type="button"
+                                    onPointerDown={(e) => e.preventDefault()} onClick={() => handleQuickHighlight()}
+                                    style={{
+                                        background: 'none', border: 'none', cursor: 'pointer', padding: btnPad,
+                                        display: 'inline-flex', alignItems: 'center', gap: 5,
+                                        color: btnColor, fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap',
+                                    }}>
+                                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" style={{ opacity: 0.9 }}>
+                                        <path d="M1.8 12.6 C 4.2 11.1, 6.8 11.1, 9 12.4 S 12.6 13.5, 14.4 12.0" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round"/>
+                                        <path d="M9.6 3.0l2.6 2.6-5.0 5.0-2.8.4.4-2.8 4.8-5.2z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round"/>
+                                    </svg>
+                                    划线
+                                </button>
+                                <span style={{ width: 1, height: 14, background: sepBg, flexShrink: 0 }} />
+                            </>
+                        )}
+                        <button type="button"
+                            onPointerDown={(e) => e.preventDefault()} onClick={() => startAnnotation()}
+                            style={{
+                                background: 'none', border: 'none', cursor: 'pointer', padding: btnPad,
+                                display: 'inline-flex', alignItems: 'center', gap: 5,
+                                color: btnColor, fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap',
+                            }}>
+                            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" style={{ opacity: 0.9 }}>
+                                <path d="M3 2.8h10a1.5 1.5 0 0 1 1.5 1.5v6.1a1.5 1.5 0 0 1-1.5 1.5H7.2l-2.8 2.1v-2.1H3a1.5 1.5 0 0 1-1.5-1.5V4.3A1.5 1.5 0 0 1 3 2.8z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round"/>
+                                <path d="M5.1 6.2h5.8M5.1 8.8h3.6" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round"/>
+                            </svg>
+                            批注
+                        </button>
+                        {canContinueNext && (
+                            <>
+                                <span style={{ width: 1, height: 14, background: sepBg, flexShrink: 0 }} />
+                                <button type="button"
+                                    onPointerDown={(e) => e.preventDefault()} onClick={() => startCrossPageContinue()}
+                                    style={{
+                                        background: 'none', border: 'none', cursor: 'pointer', padding: btnPad,
+                                        display: 'inline-flex', alignItems: 'center', gap: 5,
+                                        color: btnColor, fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap',
+                                    }}>
+                                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" style={{ opacity: 0.9 }}>
+                                        <path d="M3 8h9.4M8.8 4.2L12.7 8l-3.9 3.8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
+                                    </svg>
+                                    接着下一页
+                                </button>
+                            </>
+                        )}
+                    </div>
+                );
+            })()}
 
             {mode === 'reading' && commentingIdx !== null && !replyingTo && (
                 <div onClick={(e) => e.stopPropagation()} className="cr-rise-in" style={{
@@ -2839,16 +3350,53 @@ const StudyApp: React.FC = () => {
                             {selectedText.length > 160 ? selectedText.slice(0, 160) + '...' : selectedText}
                         </div>
                     )}
-                    <textarea value={commentText} onChange={e => setCommentText(e.target.value)} placeholder="写下你的想法..."
+                    <textarea value={commentText} onChange={e => setCommentText(e.target.value)} placeholder={convertingMark ? '为这句划线补写批注...' : '写下你的想法...'}
                         style={{ width: '100%', minHeight: 72, border: 'none', background: 'transparent', fontSize: 14, color: readerNightMode ? '#ddd' : '#444', resize: 'none', outline: 'none', lineHeight: 1.6 }} autoFocus />
                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-                        <button onClick={() => { setCommentingIdx(null); setCommentText(''); setSelectedText(''); setSelRange(null); }}
+                        <button onClick={() => { setCommentingIdx(null); setCommentText(''); setSelectedText(''); setSelRange(null); setConvertingMark(null); }}
                             style={{ background: 'none', border: `1px solid ${readerNightMode ? 'rgba(255,255,255,.1)' : 'rgba(60,55,45,.1)'}`, borderRadius: 12, padding: '7px 16px', fontSize: 12, color: readerNightMode ? '#888' : '#999', cursor: 'pointer' }}>取消</button>
                         <button onClick={handleAddComment}
                             style={{ background: readerNightMode ? '#ebe8e1' : INK, border: 'none', borderRadius: 12, padding: '7px 18px', fontSize: 12, color: readerNightMode ? '#222' : 'white', cursor: 'pointer', fontWeight: 600, opacity: commentText.trim() ? 1 : 0.5 }}>保存</button>
                     </div>
                 </div>
             )}
+
+            {/* 点已有划线弹出的小玻璃浮层（仅纯划线点击时显示；叠加在批注上时并入批注弹窗底行） */}
+            {mode === 'reading' && activeMarks.length > 0 && activeComments.length === 0 && commentingIdx === null && (() => {
+                const m = activeMarks.find(x => canEditHighlight(x)) || activeMarks[0];
+                const canDelete = canEditHighlight(m);
+                const mInk = readerNightMode ? '#e5e0d8' : INK;
+                const mDiv = readerNightMode ? 'rgba(255,255,255,0.14)' : 'rgba(60,55,45,0.14)';
+                return (
+                    <div onClick={(e) => e.stopPropagation()} className="cr-pop-sm-c" style={{
+                        position: 'absolute', bottom: 34, left: '50%', transform: 'translateX(-50%)', zIndex: 24,
+                        display: 'inline-flex', alignItems: 'center', padding: '5px 8px', borderRadius: 999,
+                        background: readerNightMode
+                            ? 'rgba(40,40,40,0.72)'
+                            : 'linear-gradient(rgba(255,255,255,0.32), rgba(255,255,255,0.06) 45%), rgba(252,251,248,0.78)',
+                        backdropFilter: 'blur(32px) saturate(1.7)', WebkitBackdropFilter: 'blur(32px) saturate(1.7)' as any,
+                        border: `1px solid ${readerNightMode ? 'rgba(255,255,255,0.10)' : 'rgba(60,55,45,0.10)'}`,
+                        boxShadow: readerNightMode
+                            ? '0 8px 28px rgba(0,0,0,0.45)'
+                            : '0 8px 24px rgba(40,35,25,0.14), inset 0 1px 0 rgba(255,255,255,0.75)',
+                        whiteSpace: 'nowrap',
+                    }}>
+                        <button type="button" onClick={() => startConvertMarkToComment(m)} style={{
+                            background: 'none', border: 'none', cursor: 'pointer', padding: '6px 13px',
+                            fontSize: 12.5, fontWeight: 600, color: mInk,
+                        }}>写批注</button>
+                        {canDelete && (
+                            <>
+                                <span style={{ width: 1, height: 13, background: mDiv }} />
+                                <button type="button" onClick={() => handleDeleteHighlight(m)} style={{
+                                    background: 'none', border: 'none', cursor: 'pointer', padding: '6px 13px',
+                                    fontSize: 12.5, fontWeight: 500, color: readerNightMode ? '#d88c8c' : '#a65252',
+                                }}>删除划线</button>
+                            </>
+                        )}
+                    </div>
+                );
+            })()}
 
             {/* Note popup — shows all overlapping annotations */}
             {activeComments.length > 0 && (
@@ -2861,7 +3409,7 @@ const StudyApp: React.FC = () => {
                     boxShadow: readerNightMode ? '0 -4px 32px rgba(0,0,0,0.25)' : '0 -4px 32px rgba(0,0,0,0.08)',
                     zIndex: 20, maxHeight: '50vh', overflow: 'auto',
                 }} className="no-scrollbar cr-rise-in">
-                    <button aria-label="关闭批注" onClick={() => setActiveComments([])} style={{ position: 'absolute', top: 10, right: 14, background: 'none', border: 'none', fontSize: 18, color: readerNightMode ? '#666' : '#ccc', cursor: 'pointer', lineHeight: 1, zIndex: 1 }}>×</button>
+                    <button aria-label="关闭批注" onClick={() => { setActiveComments([]); setActiveMarks([]); }} style={{ position: 'absolute', top: 10, right: 14, background: 'none', border: 'none', fontSize: 18, color: readerNightMode ? '#666' : '#ccc', cursor: 'pointer', lineHeight: 1, zIndex: 1 }}>×</button>
                     {(() => {
                         const topLevel = activeComments.filter(ac => !ac.reply_to);
                         const replies = activeComments.filter(ac => ac.reply_to);
@@ -2898,6 +3446,22 @@ const StudyApp: React.FC = () => {
                             </React.Fragment>
                         );
                         return topLevel.map(ac => renderThread(ac, 0));
+                    })()}
+                    {activeMarks.length > 0 && (() => {
+                        const m = activeMarks.find(x => canEditHighlight(x)) || activeMarks[0];
+                        const canDelete = canEditHighlight(m);
+                        const inkColor = readerNightMode ? '#ccc' : INK;
+                        const subColor = readerNightMode ? '#888' : '#999';
+                        const dividerColor = readerNightMode ? 'rgba(255,255,255,.08)' : 'rgba(60,55,45,.08)';
+                        return (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4, paddingTop: 10, borderTop: `1px solid ${dividerColor}` }}>
+                                <span style={{ fontSize: 11.5, color: subColor, flex: 1 }}>此句已划好句</span>
+                                <button onClick={() => startConvertMarkToComment(m)} style={{ background: 'none', border: `1px solid ${dividerColor}`, borderRadius: 10, padding: '4px 12px', fontSize: 11, color: inkColor, cursor: 'pointer' }}>写批注</button>
+                                {canDelete && (
+                                    <button onClick={() => handleDeleteHighlight(m)} style={{ background: 'none', border: `1px solid ${readerNightMode ? 'rgba(255,100,100,.2)' : 'rgba(200,100,100,.2)'}`, borderRadius: 10, padding: '4px 12px', fontSize: 11, color: readerNightMode ? '#c88' : '#d88', cursor: 'pointer' }}>删除划线</button>
+                                )}
+                            </div>
+                        );
                     })()}
                     {replyingTo && (
                         <div style={{ marginTop: 8, padding: '10px 12px', background: readerNightMode ? 'rgba(255,255,255,.06)' : 'rgba(60,55,45,.04)', borderRadius: 14, border: `1px solid ${readerNightMode ? 'rgba(255,255,255,.08)' : 'rgba(60,55,45,.08)'}` }}>
@@ -3050,15 +3614,18 @@ const StudyApp: React.FC = () => {
                                                 <ReaderSwitch on={showSessionClock} night={readerNightMode} />
                                             </div>
                                             <div style={{ height: 0.5, background: readerNightMode ? 'rgba(255,255,255,0.12)' : 'hsla(40,10%,40%,0.16)', margin: '4px 12px' }} />
-                                            <div style={{ display: 'flex', justifyContent: 'space-around', padding: '6px 8px' }}>
-                                                <div title="所有批注" onClick={() => { closeReaderMenu(); setAllNotesPhase('open'); }} style={{ width: 46, height: 36, borderRadius: 14, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.07)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: mInk, cursor: 'pointer' }}>
-                                                    <svg width="17" height="17" viewBox="0 0 17 17" fill="none"><rect x="2.6" y="3.2" width="11.8" height="9.4" rx="2.8" stroke="currentColor" strokeWidth="1.3"/><path d="M5.6 6.6h5.8M5.6 9.3h3.8" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round"/></svg>
+                                            <div style={{ display: 'flex', justifyContent: 'space-around', gap: 4, padding: '6px 6px' }}>
+                                                <div title="所有批注" onClick={() => { closeReaderMenu(); setAllNotesPhase('open'); }} style={{ flex: 1, height: 36, borderRadius: 14, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.07)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: mInk, cursor: 'pointer' }}>
+                                                    <svg width="16" height="16" viewBox="0 0 17 17" fill="none"><rect x="2.6" y="3.2" width="11.8" height="9.4" rx="2.8" stroke="currentColor" strokeWidth="1.3"/><path d="M5.6 6.6h5.8M5.6 9.3h3.8" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round"/></svg>
                                                 </div>
-                                                <div title="导出文本" onClick={() => { closeReaderMenu(); handleExport(); }} style={{ width: 46, height: 36, borderRadius: 14, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.07)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: mInk, cursor: 'pointer' }}>
-                                                    <svg width="17" height="17" viewBox="0 0 17 17" fill="none"><path d="M8.5 9.8V2.5M8.5 2.5L6.2 4.8M8.5 2.5l2.3 2.3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"/><path d="M3.3 8.6v2.9a2.2 2.2 0 002.2 2.2h6a2.2 2.2 0 002.2-2.2V8.6" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/></svg>
+                                                <div title="本书摘抄" onClick={() => { closeReaderMenu(); setBookMarksPhase('open'); }} style={{ flex: 1, height: 36, borderRadius: 14, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.07)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: mInk, cursor: 'pointer' }}>
+                                                    <svg width="16" height="16" viewBox="0 0 17 17" fill="none"><path d="M2.6 12.6 C 5 11.2, 7.6 11.2, 9.8 12.4 S 13.2 13.5, 14.8 12.0" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/><path d="M9.8 3.2l2.6 2.6-5.0 5.0-2.8.4.4-2.8 4.8-5.2z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round"/></svg>
                                                 </div>
-                                                <div title="本书统计" onClick={() => { closeReaderMenu(); openStatsDrawer('book'); }} style={{ width: 46, height: 36, borderRadius: 14, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.07)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: mInk, cursor: 'pointer' }}>
-                                                    <svg width="17" height="17" viewBox="0 0 17 17" fill="none"><circle cx="8.5" cy="8.5" r="5.7" stroke="currentColor" strokeWidth="1.3"/><path d="M8.5 5.3v3.2l2.3 1.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"/></svg>
+                                                <div title="导出文本" onClick={() => { closeReaderMenu(); handleExport(); }} style={{ flex: 1, height: 36, borderRadius: 14, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.07)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: mInk, cursor: 'pointer' }}>
+                                                    <svg width="16" height="16" viewBox="0 0 17 17" fill="none"><path d="M8.5 9.8V2.5M8.5 2.5L6.2 4.8M8.5 2.5l2.3 2.3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"/><path d="M3.3 8.6v2.9a2.2 2.2 0 002.2 2.2h6a2.2 2.2 0 002.2-2.2V8.6" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/></svg>
+                                                </div>
+                                                <div title="本书统计" onClick={() => { closeReaderMenu(); openStatsDrawer('book'); }} style={{ flex: 1, height: 36, borderRadius: 14, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.07)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: mInk, cursor: 'pointer' }}>
+                                                    <svg width="16" height="16" viewBox="0 0 17 17" fill="none"><circle cx="8.5" cy="8.5" r="5.7" stroke="currentColor" strokeWidth="1.3"/><path d="M8.5 5.3v3.2l2.3 1.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"/></svg>
                                                 </div>
                                             </div>
                                         </>
@@ -3350,7 +3917,7 @@ const StudyApp: React.FC = () => {
                                                     position: 'relative', zIndex: 1, fontSize: demoFs, lineHeight: demoSp.lineHeight, letterSpacing: demoSp.letterSpacing,
                                                     color: readerNightMode ? '#ccc' : '#333', textIndent: '1.5em', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word',
                                                 } as React.CSSProperties}>
-                                                    {assistOn ? renderAssistText(ASSIST_DEMO, 0, ASSIST_DEMO.length, demoFs, -1, []) : ASSIST_DEMO}
+                                                    {assistOn ? renderAssistText(ASSIST_DEMO, 0, ASSIST_DEMO.length, demoFs, -1, [], []) : ASSIST_DEMO}
                                                 </div>
                                                 {demoLn && demoCol && (<>
                                                     <div aria-hidden style={{ position: 'absolute', left: 0, right: 0, top: demoLn.bottom + padY, bottom: 0, zIndex: 2, background: focusVeil(readerNightMode), pointerEvents: 'none' }} />
@@ -3506,6 +4073,7 @@ const StudyApp: React.FC = () => {
                                                 { k: '本次阅读', v: fmtClock(clockSeconds) },
                                                 { k: '状态', v: Number(bookRow?.total_seconds || 0) > 0 ? '看过' : '没看过' },
                                                 { k: '最近阅读', v: bookRow ? dayLabel(bookRow.last_read_at) : '—' },
+                                                { k: '好句划线', v: `${Number(readingStats?.highlight_counts?.[activeBook!.id] ?? bookRow?.highlight_count ?? bookHighlights.length)} 句` },
                                             ].map((r, ri) => (
                                                 <div key={r.k} className="cr-item-in" style={{ animationDelay: `${0.08 + ri * 0.06}s`, display: 'flex', alignItems: 'center', padding: '12px 4px', fontSize: 14, color: sInk, borderTop: ri === 0 ? `0.5px solid ${sBorder}` : 'none', borderBottom: `0.5px solid ${sBorder}` }}>
                                                     {r.k}<span style={{ marginLeft: 'auto', color: sInk2, fontSize: 13, fontVariantNumeric: 'tabular-nums' }}>{r.v}</span>
@@ -3514,12 +4082,15 @@ const StudyApp: React.FC = () => {
                                         </>
                                     ) : (
                                     <>
-                                    <div style={{ display: 'flex', gap: 8, margin: '8px 0 4px' }}>
+                                    <div style={{ display: 'grid', gridTemplateColumns: statsReader === 'tongbao' ? '1fr 1fr' : '1fr 1fr 1fr', gap: 8, margin: '8px 0 4px' }}>
                                         <div style={summaryCard}><div style={{ fontSize: 16, fontWeight: 700, color: sInk }}>{fmtDuration(bookScoped ? bookToday : readingStats.today_seconds)}</div><div style={{ fontSize: 11, color: sInk2, marginTop: 3 }}>今日</div></div>
                                         <div style={summaryCard}><div style={{ fontSize: 16, fontWeight: 700, color: sInk }}>{fmtDuration(bookScoped ? Number(bookRow?.total_seconds || 0) : readingStats.total_seconds)}</div><div style={{ fontSize: 11, color: sInk2, marginTop: 3 }}>累计</div></div>
                                         {bookScoped
                                             ? <div style={summaryCard}><div style={{ fontSize: 16, fontWeight: 700, color: sInk }}>{bookDays} 天</div><div style={{ fontSize: 11, color: sInk2, marginTop: 3 }}>读过天数</div></div>
                                             : <div style={summaryCard}><div style={{ fontSize: 16, fontWeight: 700, color: sInk }}>{readingStats.currentStreak || 0} 天</div><div style={{ fontSize: 11, color: sInk2, marginTop: 3 }}>连续阅读</div></div>}
+                                        {statsReader === 'tongbao' && (
+                                            <div style={summaryCard}><div style={{ fontSize: 16, fontWeight: 700, color: sInk }}>{Number(readingStats.highlight_count || 0)} 句</div><div style={{ fontSize: 11, color: sInk2, marginTop: 3 }}>好句划线</div></div>
+                                        )}
                                     </div>
                                     <div style={sectionTitle}>每天读了多少</div>
                                     <div style={sectionSub}>一个点是一天 · 点越大越深读得越久 · 小灰点是没读的日子</div>
@@ -3620,9 +4191,10 @@ const StudyApp: React.FC = () => {
                                     { key: 'records' as const, label: '阅读统计', icon: <svg width="17" height="17" viewBox="0 0 17 17" fill="none"><circle cx="8.5" cy="8.5" r="6.5" stroke="currentColor" strokeWidth="1.4"/><path d="M8.5 5v3.5l2.4 1.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/></svg> },
                                     { key: 'manage' as const, label: '管理书籍', icon: <svg width="17" height="17" viewBox="0 0 17 17" fill="none"><rect x="2.5" y="3" width="12" height="3" rx="1" stroke="currentColor" strokeWidth="1.4"/><rect x="2.5" y="7.5" width="12" height="3" rx="1" stroke="currentColor" strokeWidth="1.4"/><rect x="2.5" y="12" width="12" height="3" rx="1" stroke="currentColor" strokeWidth="1.4"/></svg> },
                                     { key: 'backup' as const, label: '备份与恢复', icon: <svg width="17" height="17" viewBox="0 0 17 17" fill="none"><path d="M4.5 12.5a3 3 0 01-.6-5.94A4.2 4.2 0 0112.3 7a2.8 2.8 0 01-.3 5.5H4.5z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"/><path d="M8.5 8.5v4M8.5 8.5L6.8 10.2M8.5 8.5l1.7 1.7" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/></svg> },
+                                    { key: 'marks' as const, label: '摘抄本', icon: <svg width="17" height="17" viewBox="0 0 17 17" fill="none"><rect x="3.5" y="2.4" width="10" height="12.2" rx="2" stroke="currentColor" strokeWidth="1.4"/><path d="M6.2 2.4v12.2M8.4 6.2h2.8M8.4 9.1h2.4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round"/></svg> },
                                 ]).map((item, i) => (
                                     <div key={item.key} className={menuPhase === 'anim' ? 'cr-item-in' : ''}
-                                        onClick={() => { if (item.key === 'records') { setShowMenu(false); openStatsDrawer('global'); } else openMenuDetail(item.key); }}
+                                        onClick={() => { if (item.key === 'records') { setShowMenu(false); openStatsDrawer('global'); } else if (item.key === 'marks') { setShowMenu(false); openShelfMarks(); } else openMenuDetail(item.key); }}
                                         style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '8px 11px', borderRadius: 13, cursor: 'pointer', color: INK, animationDelay: `${40 + i * 24}ms` }}>
                                         <span style={{ flexShrink: 0, opacity: 0.85, display: 'flex' }}>{item.icon}</span>
                                         <span style={{ fontSize: 14, flex: 1, letterSpacing: '-0.01em' }}>{item.label}</span>
@@ -3825,13 +4397,23 @@ const StudyApp: React.FC = () => {
                 },
                 onCancel: () => setConfirmBatchDelete(false),
             })}
-            {restorePreview && glassConfirm({
-                title: '恢复这个备份？',
-                desc: `${restorePreview.label}：${restorePreview.counts.books} 本书 · ${restorePreview.counts.comments} 条批注 · ${Math.round((restorePreview.counts.readingSeconds || 0) / 60)} 分钟记录。现有书库会被替换成备份内容。`,
-                confirmText: '恢复',
-                onConfirm: doBackupRestore,
-                onCancel: () => setRestorePreview(null),
-            })}
+            {restorePreview && (() => {
+                const warnings = [
+                    ...(typeof restorePreview.counts?.warning === 'string' && restorePreview.counts.warning.trim() ? [restorePreview.counts.warning.trim()] : []),
+                    ...(Array.isArray(restorePreview.counts?.warnings) ? restorePreview.counts.warnings.map((w: any) => String(w || '').trim()).filter(Boolean) : []),
+                ];
+                const hlCount = typeof restorePreview.counts?.highlights === 'number'
+                    ? restorePreview.counts.highlights
+                    : (typeof restorePreview.counts?.counts?.highlights === 'number' ? restorePreview.counts.counts.highlights : 0);
+                const hlPart = hlCount > 0 ? ` · ${hlCount} 条划线` : '';
+                return glassConfirm({
+                    title: '恢复这个备份？',
+                    desc: `${restorePreview.label}：${restorePreview.counts.books} 本书 · ${restorePreview.counts.comments} 条批注${hlPart} · ${Math.round((restorePreview.counts.readingSeconds || 0) / 60)} 分钟记录。现有书库会被替换成备份内容。${warnings.length ? `\n${warnings.join('\n')}` : ''}`,
+                    confirmText: '恢复',
+                    onConfirm: doBackupRestore,
+                    onCancel: () => setRestorePreview(null),
+                });
+            })()}
 
             {/* TOC overlay */}
             {showToc && (() => {
@@ -3853,10 +4435,10 @@ const StudyApp: React.FC = () => {
                             boxShadow: readerNightMode ? '0 -8px 40px rgba(0,0,0,0.5)' : '0 -8px 40px rgba(40,35,25,0.18)',
                             display: 'flex', flexDirection: 'column', overflow: 'hidden',
                         }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '16px 18px 12px', borderBottom: `1px solid ${tBorder}`, flexShrink: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '16px 18px 10px', flexShrink: 0 }}>
                             <div style={{ width: 34, height: 46, borderRadius: 6, flexShrink: 0, overflow: 'hidden', background: c.primaryBg, border: `1px solid ${tBorder}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 15, fontWeight: 700, color: tInk2 }}>
                                 {activeBook?.cover_image
-                                    ? <img src={api.imageUrl(activeBook.id, activeBook.cover_image)} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                                    ? <img src={api.imageUrl(activeBook.id, activeBook.cover_image, { thumb: true })} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                                     : (activeBook?.title || '书').charAt(0)}
                             </div>
                             <div style={{ flex: 1, minWidth: 0 }}>
@@ -3866,6 +4448,14 @@ const StudyApp: React.FC = () => {
                             <button onClick={closeToc} style={{ width: 28, height: 28, borderRadius: '50%', flexShrink: 0, background: readerNightMode ? 'rgba(255,255,255,0.10)' : 'rgba(60,55,45,0.08)', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', color: tInk2, cursor: 'pointer' }}>
                                 <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>
                             </button>
+                        </div>
+                        <div style={{ display: 'flex', padding: '0 18px 10px', borderBottom: `1px solid ${tBorder}`, flexShrink: 0 }}>
+                            <ReaderSegPill night={readerNightMode} value="toc"
+                                options={[['目录', 'toc'], [`批注 (${allComments.filter(x => !x.reply_to).length})`, 'notes'], [`摘抄 (${bookHighlights.length})`, 'marks']]}
+                                onChange={(tab) => {
+                                    if (tab === 'notes') { setShowToc(false); setTocPhase('closed'); setAllNotesPhase('open'); }
+                                    else if (tab === 'marks') { setShowToc(false); setTocPhase('closed'); setBookMarksPhase('open'); }
+                                }} />
                         </div>
                         <div ref={tocListRef} onScroll={(e) => setTocScrollTop((e.target as HTMLDivElement).scrollTop)}
                             style={{ flex: 1, overflow: 'auto' }} className="no-scrollbar">
@@ -3921,16 +4511,24 @@ const StudyApp: React.FC = () => {
                             boxShadow: readerNightMode ? '0 -8px 40px rgba(0,0,0,0.5)' : '0 -8px 40px rgba(40,35,25,0.18)',
                             display: 'flex', flexDirection: 'column', overflow: 'hidden',
                         }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '16px 18px 12px', borderBottom: `1px solid ${nBorder}`, flexShrink: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '16px 18px 10px', flexShrink: 0 }}>
                             <div style={{ width: 34, height: 46, borderRadius: 6, flexShrink: 0, overflow: 'hidden', background: c.primaryBg, border: `1px solid ${nBorder}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 15, fontWeight: 700, color: nInk2 }}>
                                 {activeBook?.cover_image
-                                    ? <img src={api.imageUrl(activeBook.id, activeBook.cover_image)} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                                    ? <img src={api.imageUrl(activeBook.id, activeBook.cover_image, { thumb: true })} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                                     : (activeBook?.title || '书').charAt(0)}
                             </div>
                             <span style={{ fontSize: 15, fontWeight: 700, color: nInk, flex: 1 }}>全部批注<span style={{ fontSize: 12, fontWeight: 400, color: nInk2, marginLeft: 6 }}>{sorted.length} 条</span></span>
                             <button onClick={closeAllNotes} style={{ width: 28, height: 28, borderRadius: '50%', flexShrink: 0, background: readerNightMode ? 'rgba(255,255,255,0.10)' : 'rgba(60,55,45,0.08)', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', color: nInk2, cursor: 'pointer' }}>
                                 <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>
                             </button>
+                        </div>
+                        <div style={{ display: 'flex', padding: '0 18px 10px', borderBottom: `1px solid ${nBorder}`, flexShrink: 0 }}>
+                            <ReaderSegPill night={readerNightMode} value="notes"
+                                options={[['目录', 'toc'], [`批注 (${sorted.length})`, 'notes'], [`摘抄 (${bookHighlights.length})`, 'marks']]}
+                                onChange={(tab) => {
+                                    if (tab === 'toc') { setAllNotesPhase('closed'); setShowToc(true); setTocPhase('open'); }
+                                    else if (tab === 'marks') { setAllNotesPhase('closed'); setBookMarksPhase('open'); }
+                                }} />
                         </div>
                         <div style={{ flex: 1, overflow: 'auto', padding: '6px 0 20px' }} className="no-scrollbar">
                             {sorted.length === 0 ? (
@@ -3950,6 +4548,170 @@ const StudyApp: React.FC = () => {
                                     <div style={{ fontSize: 13, color: nInk, lineHeight: 1.5, display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical' as any, overflow: 'hidden' }}>{cm.content}</div>
                                 </div>
                             ))}
+                        </div>
+                    </div>
+                </>
+                );
+            })()}
+
+            {/* 本书摘抄抽屉：只看本书划线，可跳回原文、转批注、删除、导出 Markdown */}
+            {bookMarksPhase !== 'closed' && activeBook && (() => {
+                const mInk = readerNightMode ? '#ddd' : INK;
+                const mInk2 = readerNightMode ? '#888' : INK2;
+                const mPaper = readerNightMode ? '#242424' : '#fffcf3';
+                const mBorder = readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.10)';
+                const leadBar = readerNightMode ? '#a8a298' : '#6e6961';
+                const noteCount = allComments.filter(cm => !cm.reply_to).length;
+                return (
+                <>
+                    <div className={bookMarksPhase === 'closing' ? 'cr-scrim-out' : 'cr-scrim-in'}
+                        onClick={closeBookMarks}
+                        style={{ position: 'absolute', inset: 0, zIndex: 30, background: readerNightMode ? 'rgba(0,0,0,0.5)' : 'rgba(30,26,20,0.35)' }} />
+                    <div onClick={(e) => e.stopPropagation()}
+                        className={bookMarksPhase === 'closing' ? 'cr-sheet-out' : 'cr-sheet-in'}
+                        style={{
+                            position: 'absolute', left: 0, right: 0, bottom: 0, top: 56, zIndex: 31,
+                            borderRadius: '24px 24px 0 0', background: mPaper,
+                            boxShadow: readerNightMode ? '0 -8px 40px rgba(0,0,0,0.5)' : '0 -8px 40px rgba(40,35,25,0.18)',
+                            display: 'flex', flexDirection: 'column', overflow: 'hidden',
+                        }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '16px 18px 10px', flexShrink: 0 }}>
+                            <div style={{ width: 34, height: 46, borderRadius: 6, flexShrink: 0, overflow: 'hidden', background: activeBook.cover_image ? '#f0ebe3' : BOOK_COVERS[(activeBook.id || 0) % BOOK_COVERS.length], border: `1px solid ${mBorder}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 15, fontWeight: 700, color: mInk2 }}>
+                                {activeBook.cover_image
+                                    ? <img src={api.imageUrl(activeBook.id, activeBook.cover_image, { thumb: true })} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                                    : (activeBook.title || '书').charAt(0)}
+                            </div>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ fontSize: 15, fontWeight: 700, color: mInk, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>本书摘抄<span style={{ fontSize: 12, fontWeight: 400, color: mInk2, marginLeft: 8 }}>{bookHighlights.length} 句</span></div>
+                                <div style={{ fontSize: 11.5, color: mInk2, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeBook.title}</div>
+                            </div>
+                            {bookHighlights.length > 0 && (
+                                <button onClick={() => handleExportHighlights(activeBook.id, activeBook.title)}
+                                    style={{ height: 28, borderRadius: 999, padding: '0 11px', flexShrink: 0, background: readerNightMode ? 'rgba(255,255,255,0.10)' : 'rgba(60,55,45,0.08)', border: 'none', fontSize: 11.5, fontWeight: 600, color: mInk, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                    <svg width="12" height="12" viewBox="0 0 17 17" fill="none"><path d="M8.5 9.8V2.5M8.5 2.5L6.2 4.8M8.5 2.5l2.3 2.3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/><path d="M3.3 8.6v2.9a2.2 2.2 0 002.2 2.2h6a2.2 2.2 0 002.2-2.2V8.6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
+                                    导出
+                                </button>
+                            )}
+                            <button onClick={closeBookMarks} style={{ width: 28, height: 28, borderRadius: '50%', flexShrink: 0, background: readerNightMode ? 'rgba(255,255,255,0.10)' : 'rgba(60,55,45,0.08)', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', color: mInk2, cursor: 'pointer' }}>
+                                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>
+                            </button>
+                        </div>
+                        <div style={{ display: 'flex', padding: '0 18px 10px', borderBottom: `1px solid ${mBorder}`, flexShrink: 0 }}>
+                            <ReaderSegPill night={readerNightMode} value="marks"
+                                options={[['目录', 'toc'], [`批注 (${noteCount})`, 'notes'], [`摘抄 (${bookHighlights.length})`, 'marks']]}
+                                onChange={(tab) => {
+                                    if (tab === 'toc') { setBookMarksPhase('closed'); setShowToc(true); setTocPhase('open'); }
+                                    else if (tab === 'notes') { setBookMarksPhase('closed'); setAllNotesPhase('open'); }
+                                }} />
+                        </div>
+                        <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '6px 0 20px' }} className="no-scrollbar">
+                            {bookHighlights.length === 0 ? (
+                                <div style={{ padding: '36px 20px', fontSize: 13, color: mInk2, textAlign: 'center', lineHeight: 1.7 }}>
+                                    这本书还没有摘抄<br/><span style={{ fontSize: 11.5, opacity: 0.78 }}>阅读时选中好句点「划线」就会收在这里</span>
+                                </div>
+                            ) : bookHighlights.map(hm => {
+                                const pg = findPageForParaIdx(hm.paragraph_idx, totalPages, hm.sel_start_idx ?? 0);
+                                return (
+                                    <div key={hm.id}
+                                        onClick={() => { rememberReturnPoint(); closeBookMarks(); jumpToParagraph(hm.paragraph_idx, hm.sel_start_idx ?? 0); }}
+                                        style={{ padding: '12px 18px', cursor: 'pointer', borderBottom: `1px solid ${readerNightMode ? 'rgba(255,255,255,0.05)' : 'rgba(60,55,45,0.06)'}` }}>
+                                        <div style={{ borderLeft: `2px solid ${leadBar}`, paddingLeft: 10, fontSize: 13.5, color: mInk, lineHeight: 1.65, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                                            {hm.selected_text}
+                                        </div>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8, paddingLeft: 12, fontSize: 11, color: mInk2 }}>
+                                            {pg >= 0 && <span>p.{pg + 1}</span>}
+                                            <span>{fmtMarkTime(hm.created_at)}</span>
+                                            <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 10 }}>
+                                                <button type="button" onClick={(e) => { e.stopPropagation(); closeBookMarks(); startConvertMarkToComment(hm); }}
+                                                    style={{ background: 'none', border: 'none', padding: 0, fontSize: 11.5, color: mInk, cursor: 'pointer', fontWeight: 500 }}>写批注</button>
+                                                {canEditHighlight(hm) && (
+                                                    <button type="button" onClick={(e) => { e.stopPropagation(); handleDeleteHighlight(hm); }}
+                                                        style={{ background: 'none', border: 'none', padding: 0, fontSize: 11.5, color: readerNightMode ? '#c88' : '#b26464', cursor: 'pointer' }}>删除</button>
+                                                )}
+                                            </span>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+                </>
+                );
+            })()}
+
+            {/* 书架全书摘抄本抽屉（右上角下拉第四行点开）：展示所有书的摘抄，标书名，点条跳回原文，支持导出 Markdown */}
+            {shelfMarksPhase !== 'closed' && (() => {
+                const sInk = INK;
+                const sInk2 = INK2;
+                const sPaper = '#fffcf3';
+                const sBorder = 'rgba(60,55,45,0.10)';
+                return (
+                <>
+                    <div className={shelfMarksPhase === 'closing' ? 'cr-scrim-out' : 'cr-scrim-in'}
+                        onClick={closeShelfMarks}
+                        style={{ position: 'absolute', inset: 0, zIndex: 30, background: 'rgba(30,26,20,0.35)' }} />
+                    <div onClick={(e) => e.stopPropagation()}
+                        className={shelfMarksPhase === 'closing' ? 'cr-sheet-out' : 'cr-sheet-in'}
+                        style={{
+                            position: 'absolute', left: 0, right: 0, bottom: 0, top: 56, zIndex: 31,
+                            borderRadius: '24px 24px 0 0', background: sPaper,
+                            boxShadow: '0 -8px 40px rgba(40,35,25,0.18)',
+                            display: 'flex', flexDirection: 'column', overflow: 'hidden',
+                        }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '16px 18px 12px', borderBottom: `1px solid ${sBorder}`, flexShrink: 0 }}>
+                            <span style={{ width: 30, height: 30, borderRadius: 10, background: 'rgba(60,55,45,0.07)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: sInk, flexShrink: 0 }}>
+                                <svg width="16" height="16" viewBox="0 0 17 17" fill="none"><rect x="3.5" y="2.4" width="10" height="12.2" rx="2" stroke="currentColor" strokeWidth="1.4"/><path d="M6.2 2.4v12.2M8.4 6.2h2.8M8.4 9.1h2.4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round"/></svg>
+                            </span>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ fontSize: 15, fontWeight: 700, color: sInk }}>摘抄本<span style={{ fontSize: 12, fontWeight: 400, color: sInk2, marginLeft: 8 }}>{shelfMarks.length} 句</span></div>
+                                <div style={{ fontSize: 11.5, color: sInk2, marginTop: 1 }}>全部书籍的好句划线 · 点一条回到原文</div>
+                            </div>
+                            {shelfMarks.length > 0 && (
+                                <button onClick={() => handleExportHighlights()}
+                                    style={{ height: 28, borderRadius: 999, padding: '0 11px', flexShrink: 0, background: 'rgba(60,55,45,0.08)', border: 'none', fontSize: 11.5, fontWeight: 600, color: sInk, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                    <svg width="12" height="12" viewBox="0 0 17 17" fill="none"><path d="M8.5 9.8V2.5M8.5 2.5L6.2 4.8M8.5 2.5l2.3 2.3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/><path d="M3.3 8.6v2.9a2.2 2.2 0 002.2 2.2h6a2.2 2.2 0 002.2-2.2V8.6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
+                                    导出
+                                </button>
+                            )}
+                            <button onClick={closeShelfMarks} style={{ width: 28, height: 28, borderRadius: '50%', flexShrink: 0, background: 'rgba(60,55,45,0.08)', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', color: sInk2, cursor: 'pointer' }}>
+                                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>
+                            </button>
+                        </div>
+                        <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '6px 0 24px' }} className="no-scrollbar">
+                            {shelfMarksLoading ? (
+                                <div style={{ padding: '40px 20px', fontSize: 13, color: sInk2, textAlign: 'center' }}>正在翻开摘抄本…</div>
+                            ) : shelfMarks.length === 0 ? (
+                                <div style={{ padding: '40px 20px', fontSize: 13, color: sInk2, textAlign: 'center', lineHeight: 1.7 }}>
+                                    摘抄本还是空的<br/><span style={{ fontSize: 11.5, opacity: 0.78 }}>在任意书里选中喜欢的句子点「划线」，都会收在这里</span>
+                                </div>
+                            ) : shelfMarks.map(hm => {
+                                const targetBook = books.find(b => b.id === hm.book_id);
+                                return (
+                                    <div key={hm.id}
+                                        onClick={() => {
+                                            if (!targetBook) { toast('书架上找不到这本书'); return; }
+                                            closeShelfMarks();
+                                            openBook(targetBook, { paraIdx: hm.paragraph_idx, charOffset: hm.sel_start_idx ?? 0 });
+                                        }}
+                                        style={{ padding: '12px 18px', cursor: 'pointer', borderBottom: '1px solid rgba(60,55,45,0.06)' }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 7 }}>
+                                            <span style={{ fontSize: 11.5, fontWeight: 600, color: sInk, background: 'rgba(60,55,45,0.06)', padding: '2px 8px', borderRadius: 999, maxWidth: '72%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                《{hm.book_title || targetBook?.title || `书 #${hm.book_id}`}》
+                                            </span>
+                                            <span style={{ fontSize: 11, color: sInk2, marginLeft: 'auto', flexShrink: 0 }}>{fmtMarkTime(hm.created_at)}</span>
+                                        </div>
+                                        <div style={{ borderLeft: '2px solid #6e6961', paddingLeft: 10, fontSize: 13.5, color: sInk, lineHeight: 1.65, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                                            {hm.selected_text}
+                                        </div>
+                                        {canEditHighlight(hm) && (
+                                            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
+                                                <button type="button" onClick={(e) => { e.stopPropagation(); handleDeleteHighlight(hm); }}
+                                                    style={{ background: 'none', border: 'none', padding: 0, fontSize: 11, color: '#b26464', cursor: 'pointer' }}>删除</button>
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
                         </div>
                     </div>
                 </>

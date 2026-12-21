@@ -969,7 +969,7 @@ const StudyApp: React.FC = () => {
     const closeShelfMarks = () => { setShelfMarksPhase('closing'); setTimeout(() => setShelfMarksPhase(p => p === 'closing' ? 'closed' : p), 240); };
     const closeBookMarks = () => { setBookMarksPhase('closing'); setTimeout(() => setBookMarksPhase(p => p === 'closing' ? 'closed' : p), 240); };
     const author = useCallback((from?: string) => resolveAuthor(from, humanName, aiList, readerNightMode), [humanName, aiList, readerNightMode]);
-    const canEditHighlight = useCallback((m: BookHighlight) => m.reader === 'tongbao' || author(m.from_who).canDelete, [author]);
+    const canEditHighlight = useCallback((m: BookHighlight) => author(m.from_who).canDelete, [author]);
     const displayName = (from?: string) => author(from).name;
     const saveProfiles = async (human: string, list: { name: string; color: number }[], merged: number) => {
         let saved = true;

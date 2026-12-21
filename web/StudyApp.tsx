@@ -2536,9 +2536,13 @@ const StudyApp: React.FC = () => {
         setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
-    const handleExport = () => {
+    const handleExport = async () => {
         if (!activeBook) return;
-        window.open(`${BASE}/v1/books/${activeBook.id}/export?format=epub`, '_blank');
+        const safeName = `${(activeBook.title || `book-${activeBook.id}`).replace(/[/\\:*?"<>|]/g, '_')}.epub`;
+        try {
+            const blob = await api.exportBook(activeBook.id, 'epub');
+            saveBlobFile(blob, safeName);
+        } catch (e: any) { toast(`导出失败: ${e?.message || '未知错误'}`); }
     };
 
     const handleExportHighlights = async (bookId?: number, bookTitle?: string) => {

@@ -130,7 +130,10 @@ export const api = {
     request(`/v1/books/${bookId}/toc`),
   exportBook: async (bookId: number, format = 'epub') => {
     const res = await fetch(`${BASE}/v1/books/${bookId}/export?format=${format}`, { headers: { 'x-owner-key': ROOM_OWNER_KEY } });
-    if (!res.ok) throw new Error('Export failed');
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw Object.assign(new Error(`${res.status} ${text || res.statusText}`), { status: res.status });
+    }
     return res.blob();
   },
   // thumb：书架封面要缩小图（服务端没装 Pillow 时照样回原图）

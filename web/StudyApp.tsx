@@ -3141,12 +3141,6 @@ const StudyApp: React.FC = () => {
                                                     )}
                                                 </div>
                                             </button>
-                                            {!editMode && (
-                                                <button onClick={(e) => { e.stopPropagation(); setConfirmDelete(book.id); }}
-                                                    style={{ position: 'absolute', top: 4, left: 8, width: 20, height: 20, borderRadius: '50%', background: 'rgba(0,0,0,0.4)', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                                    <span style={{ color: 'white', fontSize: 12, lineHeight: 1 }}>×</span>
-                                                </button>
-                                            )}
                                         </div>
                                     );
                                 })}

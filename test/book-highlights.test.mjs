@@ -404,6 +404,45 @@ for (const fromFile of [false, true]) {
   });
 }
 
+test('list_highlights accepts numeric strings and rejects invalid book IDs', async t => {
+  const f = await fixture(t);
+  const { highlight } = await f.post();
+  const list = book_id => handleTool('list_highlights', { book_id });
+  assert.deepEqual(list('1'), [highlight]);
+  assert.deepEqual(list('1'), list(1));
+  assert.deepEqual(list('2'), []);
+  assert.equal(list('99').error, 'Book not found');
+  for (const id of ['', '0', '-1', '1.2', '1junk', '9007199254740992', true, [1], null]) {
+    assert.equal(list(id).error, 'Invalid book_id');
+  }
+});
+
+test('both notebook downloads sign the current web display name without changing the author ID', async t => {
+  const f = await fixture(t);
+  const { highlight } = await f.post();
+  for (const path of [route, '/v1/books/highlights']) {
+    const read = async encoded => {
+      const headers = { ...ownerHeaders };
+      if (encoded != null) headers['x-coread-human-name'] = encoded;
+      const res = await fetch(f.origin + path + '?format=md', { headers });
+      assert.equal(res.status, 200);
+      return res.text();
+    };
+    const first = await read(encodeURIComponent(' 小舟 🙂 '));
+    assert.match(first, /^小舟 🙂 · 第 1 段 · /m);
+    const second = await read(encodeURIComponent('岩 & [山]* <月>'));
+    assert.ok(second.includes('岩 &amp; \\[山\\]\\* &lt;月\\> · 第 1 段 · '));
+    assert.doesNotMatch(second, /小舟|human/);
+    assert.ok((await read('1.%20Reader')).includes('1\\. Reader · 第 1 段'));
+    for (const encoded of [undefined, '', 'human', '%FF', '%0A%23x', 'x'.repeat(101)]) {
+      assert.match(await read(encoded), /^我 · 第 1 段 · /m);
+    }
+  }
+  assert.equal(highlight.from_who, 'human');
+  assert.deepEqual(await f.list(), [highlight]);
+  assert.deepEqual(handleTool('list_highlights', { book_id: 1 }), [highlight]);
+});
+
 test('Markdown escapes literal entities in titles and excerpts in both notebook downloads', async t => {
   const f = await fixture(t);
   const literal = 'A & B &copy; <x';

@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>年度报告</title>
+<style>
+  @font-face { font-family: Elite; src: url(fonts/special-elite.woff2) format("woff2"); }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; }
+  html.join, html.join body { background: transparent; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+</style>
+<link rel="stylesheet" href="fonts/bold.css">
+<script type="importmap">{ "imports": { "three": "./vendor/three.module.min.js", "three/addons/": "./vendor/addons/" } }</script>
+<script src="bgm.js"></script>
+<script src="flip.js"></script>
+<script src="year.js"></script>
+<script src="slip.js"></script>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const params = new URLSearchParams(location.search), num = (k, d) => params.has(k) ? +params.get(k) : d;
+const JOIN = params.has('join'), STILL = params.has('still'); if (JOIN) document.documentElement.classList.add('join');
+// several machines may have left a letter: one is typed, the others wait to be asked for
+const all = window.YEARNOTES || []; let turnOf = 0; try { turnOf = +sessionStorage.yearLetter || 0; } catch { }
+const today = new Date(), mine = all[turnOf % (all.length || 1)], NOTE = mine?.text || `${today.getFullYear()}.${today.getMonth() + 1}.${today.getDate()}
+
+这一年的书，
+先合到这一页。
+
+折过的角还在，
+写过的字也在。
+
+明年见。`;
+// twelve characters to a line, a comma may hang past the edge; short lines stay as they were typed
+const wide = ch => /[⺀-￯—]/.test(ch) ? 1 : .55, LINES = NOTE.trim().split('\n').flatMap(line => {
+  const out = ['']; let n = 0; for (const w of (line.match(/[\x21-\x7e]+|[^]/gu) || []).flatMap(w => w.length * .55 > 12 ? [...w] : w)) { const k = [...w].reduce((s, c) => s + wide(c), 0); if (n && n + k > 12 && !/^[，。、！？；：）」』”…]$/.test(w)) { if (/^[（「『“]$/.test(out.at(-1).at(-1))) { const o = out.at(-1).at(-1); out[out.length - 1] = out.at(-1).slice(0, -1); if (out.at(-1)) out.push(o); else out[out.length - 1] = o; n = 1; } else { out.push(''); n = 0; } if (w === ' ') continue; } out[out.length - 1] += w; n += k; } return out;
+}), HASTE = Math.max(.5, Math.min(1, 90 / LINES.join('').length));
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v)), smooth = (a, b, v) => { v = clamp((v - a) / (b - a)); return v * v * (3 - 2 * v); };
+
+// ---------- the running out: the page above reads this too, so both move as one ----------
+// the snow turns back into letters the moment it leaves the heap; they pile up from the ground, and what they pile up into is the machine
+const T = { pour: .35, first: 1.45, crash: 4.9, land: 5.0, solid: [5.35, 6.5], paper: 7.0, type: 7.85 }, CLIMB = .60;
+const climb = t => CLIMB * smooth(T.pour, 2.3, t), spent = t => .80 * clamp((t - T.pour) / (T.crash - T.pour - .75)) + .20 * smooth(T.crash - .75, T.crash - .35, t);
+
+// ---------- stage ----------
+const canvas = document.getElementById('gl'), renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
+renderer.setClearColor(0x000000, 0); renderer.toneMapping = THREE.AgXToneMapping; renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
+const scene = new THREE.Scene(), pmrem = new THREE.PMREMGenerator(renderer); scene.environment = pmrem.fromScene(new RoomEnvironment(), .04).texture; scene.environmentIntensity = 0;
+const camera = new THREE.PerspectiveCamera(24, 1, .05, 20), EL = num('el', .40), WIDE = num('wide', .335), FLOOR = num('floor', .965);
+const lamp = (r, g, b, i, x, y, z, tx, ty, tz, a, p) => { const l = new THREE.SpotLight(new THREE.Color().setRGB(r, g, b), 0, 0, a, p, 2); l.position.set(x, y, z); l.target.position.set(tx, ty, tz); l.full = i; scene.add(l, l.target); return l; };
+const lamps = [
+  lamp(1, .97, .92, num('top', 1.7), .22, 1.05, .42, 0, .05, 0, .24, 1),
+  lamp(.72, .83, 1, 1.0, .40, .42, -.70, 0, .09, -.05, .5, .8),
+  lamp(.72, .83, 1, .8, -.75, .34, -.30, 0, .06, 0, .5, .9),
+  lamp(.80, .88, 1, num('front', .5), -.30, .55, 1.0, 0, .06, .05, .24, 1),
+];
+lamps[0].castShadow = true; lamps[0].shadow.mapSize.set(1024, 1024); lamps[0].shadow.bias = -.0004; lamps[0].shadow.normalBias = .002; lamps[0].shadow.radius = 4;
+let W = 1, H = 1, base = 0;
+const _p = new THREE.Vector3(), _q = new THREE.Vector3(), _w = new THREE.Vector3();
+function aim(up) { camera.setViewOffset(W, H, 0, -base - up * H, W, H); camera.updateMatrixWorld(); }
+function resize() {
+  W = innerWidth; H = innerHeight; const dpr = __flip.dpr(); renderer.setPixelRatio(dpr); renderer.setSize(W, H, false); camera.aspect = W / H;
+  const span = Math.min(WIDE * H / Math.min(W, H * .72), .95), d = span / 2 / Math.tan(camera.fov * Math.PI / 360) + .1; camera.position.set(0, Math.sin(EL) * d + .06, Math.cos(EL) * d); camera.lookAt(0, .06, 0); camera.clearViewOffset(); camera.updateMatrixWorld();
+  const foot = _p.set(0, 0, .155).project(camera).y; base = H * (Math.min(FLOOR, 1 - 58 / H) - (1 - foot) / 2); aim(0);
+  if (sand) pack();
+}
+
+// ---------- audio (synthesised) ----------
+let ac = null, master = null, wet = null, noiseBuf = null;
+function audioInit() {
+  if (ac) { ac.resume(); return; }
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  master = ac.createGain(); master.gain.value = 0.9;
+  const comp = ac.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 3;
+  master.connect(comp).connect(ac.destination);
+  noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const conv = ac.createConvolver();
+  const ir = ac.createBuffer(2, ac.sampleRate * 0.5, ac.sampleRate);
+  for (let ch = 0; ch < 2; ch++) { const x = ir.getChannelData(ch); for (let i = 0; i < x.length; i++) x[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / x.length, 3); }
+  conv.buffer = ir; wet = ac.createGain(); wet.gain.value = 0.16; conv.connect(wet).connect(master);
+  master._conv = conv;
+}
+function out(node, send = 0.5) { node.connect(master); if (send) { const s = ac.createGain(); s.gain.value = send; node.connect(s).connect(master._conv); } }
+function env(g, t, peak, atk, dec) { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + atk); g.gain.exponentialRampToValueAtTime(0.0001, t + atk + dec); }
+function noise(t, type, f, q, peak, dec, atk = 0.0008) {
+  const s = ac.createBufferSource(); s.buffer = noiseBuf; s.playbackRate.value = 0.8 + Math.random() * 0.4;
+  const fl = ac.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+  const g = ac.createGain(); env(g, t, peak, atk, dec);
+  s.connect(fl).connect(g); out(g);
+  s.start(t, Math.random() * 0.5); s.stop(t + atk + dec + 0.05);
+}
+function tone(t, f0, f1, type, peak, dec, atk = 0.001) {
+  const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, t); if (f1) o.frequency.exponentialRampToValueAtTime(f1, t + dec);
+  const g = ac.createGain(); env(g, t, peak, atk, dec); o.connect(g); out(g, 0.3); o.start(t); o.stop(t + atk + dec + 0.05);
+}
+const sfx = {
+  key(v = 1) {
+    if (!ac) return; const t = ac.currentTime + 0.005, j = Math.random();
+    noise(t, 'bandpass', 1400 + j * 500, 2.2, 0.32 * v, 0.03);            // key lever
+    tone(t, 150, 95, 'sine', 0.22 * v, 0.03);
+    const s = t + 0.022 + j * 0.008;                                       // slug hits the platen
+    noise(s, 'highpass', 2600, 0.7, 0.9 * v, 0.016);
+    noise(s, 'bandpass', 3400 + j * 900, 3, 0.35 * v, 0.045);
+    tone(s, 230, 160, 'sine', 0.28 * v, 0.022);
+    tone(s, 3150 + j * 200, 0, 'triangle', 0.025 * v, 0.07);
+    noise(s + 0.012, 'highpass', 4200, 1, 0.12, 0.006);                    // escapement tick
+    noise(t + 0.085 + j * 0.02, 'bandpass', 2300, 4, 0.12 * v, 0.014);     // key springs back
+  },
+  space() {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    noise(t, 'bandpass', 900, 1.5, 0.3, 0.035); tone(t, 120, 70, 'sine', 0.3, 0.04);
+    noise(t + 0.012, 'highpass', 4200, 1, 0.14, 0.006);
+    noise(t + 0.09, 'bandpass', 1900, 3, 0.1, 0.014);
+  },
+  ding() {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    [[2637, 0.22, 1.6], [2637 * 2.76, 0.07, 0.7], [2637 * 5.4, 0.035, 0.35], [2637 * 1.003, 0.1, 1.2]].forEach(([f, a, d]) => tone(t, f, 0, 'sine', a, d, 0.0015));
+    noise(t, 'highpass', 5000, 1, 0.1, 0.01);
+  },
+  ret(dur) {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    noise(t, 'bandpass', 700, 1.2, 0.09, 0.012); tone(t, 180, 120, 'sine', 0.12, 0.03);    // lever grab
+    noise(t + 0.03, 'bandpass', 2600, 4, 0.18, 0.01); noise(t + 0.075, 'bandpass', 2600, 4, 0.18, 0.01); // line-space ratchet
+    const n = 16;
+    for (let i = 0; i < n; i++) { const k = i / n; noise(t + 0.1 + dur * (1 - Math.pow(1 - k, 1.6)), 'bandpass', 3000 + Math.random() * 1500, 5, 0.05 + 0.04 * Math.random(), 0.008); }
+    const s = ac.createBufferSource(); s.buffer = noiseBuf;
+    const fl = ac.createBiquadFilter(); fl.type = 'bandpass'; fl.frequency.setValueAtTime(600, t); fl.frequency.linearRampToValueAtTime(1300, t + dur); fl.Q.value = 0.9;
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.11, t + 0.08); g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.08);
+    s.connect(fl).connect(g); out(g, 0.2); s.start(t); s.stop(t + dur + 0.1);
+    const e = t + 0.1 + dur;                                                         // carriage hits the stop
+    noise(e, 'highpass', 1800, 0.8, 0.6, 0.02); tone(e, 140, 80, 'sine', 0.45, 0.05); tone(e, 2400, 0, 'triangle', 0.03, 0.09);
+  },
+  feed(dur, clicks) {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    for (let i = 0; i < clicks; i++) noise(t + dur * i / clicks + Math.random() * 0.01, 'bandpass', 2700 + Math.random() * 700, 5, 0.16, 0.009);
+    const s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+    const fl = ac.createBiquadFilter(); fl.type = 'bandpass'; fl.frequency.value = 3200; fl.Q.value = 0.6;
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.06, t + 0.1); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(fl).connect(g); out(g, 0.2); s.start(t); s.stop(t + dur + 0.05);
+  },
+  flutter() {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    const s = ac.createBufferSource(); s.buffer = noiseBuf;
+    const fl = ac.createBiquadFilter(); fl.type = 'bandpass'; fl.frequency.value = 1200 + Math.random() * 1600; fl.Q.value = 0.8;
+    const g = ac.createGain(); g.gain.value = 0;
+    const lfo = ac.createOscillator(); lfo.frequency.value = 14 + Math.random() * 8;
+    const lg = ac.createGain(); lg.gain.value = 0.02; lfo.connect(lg).connect(g.gain);
+    const g2 = ac.createGain(); g2.gain.setValueAtTime(0.0001, t); g2.gain.exponentialRampToValueAtTime(1, t + 0.05); g2.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+    s.connect(fl).connect(g).connect(g2); out(g2, 0.6); lfo.start(t); s.start(t, Math.random() * 0.4); s.stop(t + 0.6); lfo.stop(t + 0.6);
+    tone(t + 0.02, 1568 * (1 + Math.floor(Math.random() * 4) * 0.25), 0, 'sine', 0.012, 0.9, 0.02);
+  },
+};
+
+
+sfx.land = () => { if (!ac) return; const t = ac.currentTime + .005; tone(t, 88, 38, 'sine', .9, .22); tone(t, 170, 70, 'triangle', .30, .09); noise(t, 'lowpass', 900, .7, .8, .10); noise(t, 'highpass', 2400, .7, .35, .05); for (let i = 0; i < 9; i++) noise(t + .02 + i * .016 + Math.random() * .012, 'bandpass', 2200 + Math.random() * 1800, 4, .26 * (1 - i / 11), .014); noise(t + .03, 'bandpass', 1900, .4, .30, .9, .02); noise(t + .10, 'highpass', 4200, .5, .09, 1.3, .05); };
+sfx.rush = d => { if (!ac) return; noise(ac.currentTime + .005, 'bandpass', 1500, .5, .34, .10, d); };
+sfx.pour = dur => { if (!ac) return; const t = ac.currentTime + .02, s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true; const f = ac.createBiquadFilter(), g = ac.createGain(); f.type = 'bandpass'; f.frequency.setValueAtTime(5200, t); f.frequency.linearRampToValueAtTime(2600, t + dur); f.Q.value = .5; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.045, t + .9); g.gain.setValueAtTime(.045, t + dur * .75); g.gain.exponentialRampToValueAtTime(.0001, t + dur); s.connect(f).connect(g); out(g, .5); s.start(t); s.stop(t + dur + .1); };
+
+// ---------- typewriter model ----------
+const loader = new GLTFLoader();
+let model, carriage, platen, spacebar;
+const keyMap = new Map();
+const keyRest = new Map();
+const keyAnim = new Map();   // obj -> {t0, depth}
+
+const BODY = { ink: [0.035, 0.04, 0.06], dusk: [0.22, 0.26, 0.36] };
+const bodyKey = params.get('body') || 'ink';
+async function loadModel() {
+  const gltf = await ((JOIN && await parent.__glb) ? loader.parseAsync(new Uint8Array(await parent.__glb).slice().buffer, '') : loader.loadAsync('./typewriter.glb'));
+  model = gltf.scene;
+  model.traverse(o => {
+    if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; if (o.material.name === 'Rubber') o.material.roughness = Math.max(o.material.roughness, 0.75); if (o.material.name === 'Chrome') o.material.roughness = Math.max(o.material.roughness, 0.55);
+      // the Blender lights were big soft panels; three's point-like spots need rougher coats or the highlights blow out
+      if (o.material.clearcoat) o.material.clearcoatRoughness = Math.max(o.material.clearcoatRoughness, 0.35);
+      if (o.material.name === 'KeyTop') o.material.roughness = Math.max(o.material.roughness, 0.28);
+      if (o.material.name === 'Lacquer') { if (BODY[bodyKey]) o.material.color.setRGB(...BODY[bodyKey], THREE.SRGBColorSpace); o.material.clearcoat = 0; o.material.roughness = 0.78; o.material.metalness = 0; } }
+  });
+  carriage = model.getObjectByName('carriage');
+  platen = model.getObjectByName('platen');
+  spacebar = model.getObjectByName('spacebar');
+  const labels = [];
+  model.traverse(o => { if (/^key_/.test(o.name) && o.parent && !/^key_/.test(o.parent.name)) labels.push(o); });
+  const names = { comma: ',', period: '.', slash: '/', semicolon: ';' };
+  const legends = labels.map(o => { const n = o.name.slice(4); return names[n] || n; });
+  labels.forEach((o, i) => { keyMap.set(legends[i], o); keyRest.set(o, o.position.y); });
+  keyRest.set(spacebar, spacebar.position.y);
+  scene.add(model);
+}
+
+function keyFor(ch) {
+  if (ch === ' ') return spacebar;
+  const u = ch.toUpperCase();
+  if (keyMap.has(u)) return keyMap.get(u);
+  const alias = { ':': ';', "'": '8', '—': '0', '-': '0', '?': '/', '!': '1' };
+  if (alias[ch]) return keyMap.get(alias[ch]);
+  const all = [...keyMap.values()]; return all[(ch.charCodeAt(0) * 7) % all.length];
+}
+function press(obj, depth = 0.0042) { keyAnim.set(obj, { t0: clock, depth }); }
+function updateKeys() {
+  for (const [obj, a] of keyAnim) {
+    const e = clock - a.t0;
+    let d;
+    if (e < 0.035) d = e / 0.035;
+    else if (e < 0.06) d = 1;
+    else if (e < 0.2) { const k = (e - 0.06) / 0.14; d = Math.cos(k * Math.PI * 1.5) * Math.exp(-k * 3.2); d = Math.max(d, -0.12); }
+    else { d = 0; keyAnim.delete(obj); }
+    obj.position.y = keyRest.get(obj) - d * a.depth;
+  }
+}
+
+
+
+// ---------- the sheet ----------
+const PXM = 4400, PW = .205, LINE_H = .0205, TOP_M = .030, PH = Math.max(.33, TOP_M + LINES.length * LINE_H + .03), CW = Math.round(PW * PXM), CH = Math.round(PH * PXM), FONT_PX = num('font', 60), BEND = .55, TILT = THREE.MathUtils.degToRad(18);
+const TYPE = new THREE.Vector3(0, .1386, -.113), UP = new THREE.Vector3(0, Math.cos(TILT), -Math.sin(TILT)), NRM = new THREE.Vector3(0, Math.sin(TILT), Math.cos(TILT)), FONT = `${FONT_PX}px Elite, NoteSong, "Songti SC", "Noto Serif SC", serif`;
+function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const sheet = document.createElement('canvas'); sheet.width = CW; sheet.height = CH; const ink = sheet.getContext('2d'), sheetTex = new THREE.CanvasTexture(sheet); sheetTex.colorSpace = THREE.SRGBColorSpace; sheetTex.anisotropy = 8;
+{ const r = rng(7); ink.fillStyle = '#ece5d6'; ink.fillRect(0, 0, CW, CH); for (let i = 0; i < 9000; i++) { ink.fillStyle = r() < .5 ? 'rgba(120,100,70,.05)' : 'rgba(255,255,255,.06)'; ink.fillRect(r() * CW, r() * CH, 1 + r() * 2, 1 + r() * 2); }
+  for (let i = 0; i < 260; i++) { ink.strokeStyle = 'rgba(110,95,70,.05)'; ink.lineWidth = .6; const x = r() * CW, y = r() * CH, a = r() * 6.28, l = 6 + r() * 18; ink.beginPath(); ink.moveTo(x, y); ink.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); ink.stroke(); } }
+let rows = [];
+function layout() {
+  ink.font = FONT; const gap = FONT_PX * .06; rows = LINES.map((line, i) => { let x = 0; const cells = [...line].map(ch => { const w = /[⺀-￯]/.test(ch) ? FONT_PX : ink.measureText(ch).width, c = { ch, x: x + w / 2 }; x += w + gap; return c; }); return { cells, w: x, sign: i === LINES.length - 1 && line[0] === '—' }; });
+  const left = (CW - Math.max(0, ...rows.filter(r => !r.sign).map(r => r.w))) / 2; for (const r of rows) { const off = r.sign ? CW - left - r.w : left; for (const c of r.cells) c.x += off; }
+}
+function strike(c, L) {
+  const r = rng(L * 131 + c.x * 17 | 0), y = TOP_M * PXM + L * LINE_H * PXM; ink.save(); ink.translate(c.x + (r() - .5) * 2, y + (r() - .5) * 2.4); ink.rotate((r() - .5) * .03); ink.font = FONT; ink.textAlign = 'center'; ink.fillStyle = '#16141a';
+  const a = .80 + r() * .18; ink.filter = 'blur(2.6px)'; ink.globalAlpha = a * .38; ink.fillText(c.ch, .4, .3); ink.filter = 'blur(.8px)'; ink.globalAlpha = a; ink.fillText(c.ch, 0, 0); if (r() < .12) { ink.globalAlpha = .18; ink.fillText(c.ch, 1.4, -1); } ink.filter = 'none';
+  ink.fillStyle = '#ece5d6'; for (let i = 0; i < 9; i++) { ink.globalAlpha = .25 + r() * .4; ink.beginPath(); ink.arc((r() - .5) * FONT_PX * .8, -r() * FONT_PX * .8, .5 + r() * 1.2, 0, 6.283); ink.fill(); } ink.restore(); sheetTex.needsUpdate = true;
+}
+const SX = 10, SY = 48, paperGeo = new THREE.PlaneGeometry(1, 1, SX, SY), paper = new THREE.Mesh(paperGeo, new THREE.MeshBasicMaterial({ map: sheetTex, side: THREE.DoubleSide, toneMapped: false })); paper.castShadow = paper.receiveShadow = true; paper.visible = false;
+let topY = 0;
+function bendPaper() {
+  const pos = paperGeo.attributes.position, uv = paperGeo.attributes.uv, vis = Math.min(PH, topY + .006);
+  for (let j = 0; j <= SY; j++) { const t = j / SY * vis, h = topY - t, back = BEND * Math.max(0, h) ** 2; for (let i = 0; i <= SX; i++) { _p.copy(TYPE).addScaledVector(UP, h).addScaledVector(NRM, -back); pos.setXYZ(j * (SX + 1) + i, (i / SX - .5) * PW, _p.y, _p.z); uv.setXY(j * (SX + 1) + i, i / SX, 1 - t / PH); } }
+  pos.needsUpdate = uv.needsUpdate = true; paperGeo.computeVertexNormals(); paperGeo.computeBoundingSphere();
+}
+const slide = { x: 0, a: 0, b: 0, t: 0, d: 0 }, roll = { a: 0, b: 0, t: 0, d: 0 };
+const carriageTo = (px, d) => Object.assign(slide, { a: slide.x, b: -(px / PXM - PW / 2), t: clock, d }), feedTo = (y, d) => Object.assign(roll, { a: topY, b: y, t: clock, d });
+function mech() {
+  if (slide.d) { const k = clamp((clock - slide.t) / slide.d); slide.x = slide.a + (slide.b - slide.a) * (1 - (1 - k) ** 2.1); if (k >= 1) slide.d = 0; carriage.position.x = slide.x; }
+  if (roll.d) { const k = clamp((clock - roll.t) / roll.d), was = topY; topY = roll.a + (roll.b - roll.a) * k * k * (3 - 2 * k); platen.rotateOnWorldAxis(_p.set(1, 0, 0), -(topY - was) / .019); bendPaper(); if (k >= 1) roll.d = 0; }
+}
+
+// ---------- the machine, painted the way the tulips were: soft light underneath, small letters floating in it ----------
+const GLYPHS = " .'`,:;-_~^\"/\\!()<>irtjvxczsoeayYLTVXO0*+=%#&8@$";
+const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quadGeo = new THREE.PlaneGeometry(2, 2), quadVS = 'void main() { gl_Position = vec4(position.xy, 0., 1.); }';
+const cellMat = new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, depthTest: false, defines: { NG: GLYPHS.length },
+  uniforms: { uScene: { value: null }, uGrid: { value: new THREE.Vector2() }, uShape: { value: null } },
+  vertexShader: quadVS, fragmentShader: /* glsl */`
+  precision highp float;
+  uniform sampler2D uScene, uShape; uniform vec2 uGrid; out vec4 o;
+  void main() {
+    vec2 cell = floor(gl_FragCoord.xy);
+    float z[6]; vec3 sum = vec3(0.); float mx = 0., ws = 0.;
+    for (int j = 0; j < 3; j++) for (int i = 0; i < 2; i++) {
+      vec4 q = textureLod(uScene, (cell + vec2((float(i) + .5) / 2., (float(j) + .5) / 3.)) / uGrid, 0.);
+      vec3 c = q.rgb; float l = q.a * smoothstep(.16, .95, dot(c, vec3(.3, .6, .1)) / max(q.a, .02));
+      z[j * 2 + i] = l; mx = max(mx, l); sum += c * (l + .02); ws += l + .02;
+    }
+    if (mx < .055) { o = vec4(0.); return; }
+    vec3 col = sum / ws; float cm = max(col.r, max(col.g, col.b));
+    for (int i = 0; i < 6; i++) z[i] = pow(z[i] / mx, 2.1) * pow(mx, 1.05);
+    float best = 1e9; int id = 0;
+    for (int g = 1; g < NG; g++) {
+      vec3 a = texelFetch(uShape, ivec2(0, g), 0).rgb, b = texelFetch(uShape, ivec2(1, g), 0).rgb;
+      float d = 0.;
+      d += (a.r - z[0]) * (a.r - z[0]) + (a.g - z[1]) * (a.g - z[1]) + (a.b - z[2]) * (a.b - z[2]);
+      d += (b.r - z[3]) * (b.r - z[3]) + (b.g - z[4]) * (b.g - z[4]) + (b.b - z[5]) * (b.b - z[5]);
+      d += .13 * (.3 + mx) * fract(sin(dot(cell, vec2(12.9898, 78.233)) + float(g) * 3.7) * 43758.5);
+      if (d < best) { best = d; id = g; }
+    }
+    vec3 hue = col / max(cm, .02);
+    o = vec4(mix(hue, vec3(1., .995, .97), .80), float(id) / 255.);
+  }` });
+const NOISE = /* glsl */`
+  float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  float soft(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f); return mix(mix(hash(i), hash(i + vec2(1., 0.)), f.x), mix(hash(i + vec2(0., 1.)), hash(i + 1.), f.x), f.y); }
+  float blob(vec2 p, vec2 c, vec2 r) { p = (p - c) / r; return exp(-dot(p, p)); }
+`;
+
+const bones = [], rise = { value: -1 }, field = { value: new THREE.Vector4(1, 1, .34, 1) }, HUSH = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+const PAINT = ({ rose: { Lacquer: [[.055, .060, .115], [.560, .330, .370], [1, .830, .770]], KeyTop: [[.80, .52, .52], [1, .900, .850], [1, .985, .950]], Chrome: [[.36, .26, .32], [.96, .78, .74], [1, .975, .940]], Rubber: [[.040, .045, .090], [.190, .150, .215], [.90, .68, .66]] }, ink: { Lacquer: [[.030, .036, .075], [.165, .170, .275], [.960, .760, .730]], KeyTop: [[.80, .56, .55], [1, .905, .860], [1, .985, .950]], Chrome: [[.34, .28, .36], [.96, .80, .76], [1, .975, .940]], Rubber: [[.022, .026, .055], [.110, .110, .185], [.86, .66, .65]] } })[params.get('tint') || 'rose'];
+const paintOf = {}; const paint = name => paintOf[name] ||= new THREE.ShaderMaterial({ side: THREE.DoubleSide, toneMapped: false, uniforms: { uA: { value: new THREE.Vector3(...(PAINT[name] || PAINT.Chrome)[0]) }, uB: { value: new THREE.Vector3(...(PAINT[name] || PAINT.Chrome)[1]) }, uC: { value: new THREE.Vector3(...(PAINT[name] || PAINT.Chrome)[2]) } },
+  vertexShader: 'varying vec3 vN, vW; void main() { vec4 w = modelMatrix * vec4(position, 1.); vW = w.xyz; vN = mat3(modelMatrix) * normal; gl_Position = projectionMatrix * viewMatrix * w; }',
+  fragmentShader: `uniform vec3 uA, uB, uC; varying vec3 vN, vW; void main() { vec3 n = normalize(vN), v = normalize(cameraPosition - vW); if (dot(n, v) < 0.) n = -n;
+    float l = .5 + .5 * dot(n, normalize(vec3(-.42, .80, .42))), rim = pow(1. - max(dot(n, v), 0.), 2.5); l = smoothstep(.30, 1.02, l) * (.70 + .30 * smoothstep(-.02, .17, vW.y)) * (1. - .34 * smoothstep(-.10, .26, vW.x)) + .22 * rim * smoothstep(.3, .9, n.y + .4);
+    vec3 c = l < .5 ? mix(uA, uB, smoothstep(0., .5, l)) : mix(uB, uC, smoothstep(.5, 1., l)); gl_FragColor = vec4(c, 1.); }` });
+const outMat = new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, transparent: true, depthTest: false, depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  uniforms: { uCells: { value: null }, uAtlas: { value: null }, uScene: { value: null }, uCell: { value: new THREE.Vector2() }, uGrid: { value: new THREE.Vector2() }, uPx: { value: 1 }, uRise: rise, uField: field },
+  vertexShader: quadVS, fragmentShader: /* glsl */`
+  precision highp float; uniform sampler2D uCells, uAtlas, uScene; uniform vec2 uCell, uGrid; uniform float uPx, uRise; uniform vec4 uField; out vec4 o; ${NOISE}
+  void main() {
+    vec2 px = gl_FragCoord.xy, c = floor(px / uCell), f = floor(px - c * uCell), full = uGrid * uCell;
+    vec4 k = texelFetch(uCells, ivec2(c), 0); float a = texelFetch(uAtlas, ivec2(floor(k.a * 255. + .5) * uCell.x + f.x, f.y), 0).r * .92;
+    float ra = hash(px + 3.) * 6.283, rr = hash(px + 29.); rr = rr * rr * uCell.x * 2.3;
+    vec4 under = textureLod(uScene, (px + vec2(cos(ra), sin(ra)) * rr) / full, 1.), halo = vec4(0.);
+    if (textureLod(uScene, px / full, 6.).a > 0.) for (int i = 0; i < 10; i++) { float t = (float(i) + hash(px + 61.)) * 2.4, d = sqrt((float(i) + .5) / 10.) * uCell.x * 9.; halo += textureLod(uScene, (px + vec2(cos(t), sin(t)) * d) / full, 3.); }
+    halo /= 10.; vec3 col = halo.rgb * .34; col = mix(col, under.rgb / max(under.a, .02), under.a * .94); col = mix(col, k.rgb, a * .86);
+    vec2 gp = floor(px / uPx); float g = hash(gp) + hash(gp + 41.) - 1.; float on = max(under.a, halo.a * .8);
+    col += (g * .085 + (vec3(hash(gp + 7.), hash(gp + 19.), hash(gp + 53.)) - .5) * .05) * on * (1. - .6 * a);
+    // uField: middle x, floor y, slope, soft edge (device px, y up). light climbs from where the letters come to rest
+    float up = px.y - uField.y + uField.z * abs(px.x - uField.x) + uField.w * (1.5 * (soft(px / uField.w * .55 + 3.) - .5) + .35 * (hash(px + 77.) - .5));
+    float lit = smoothstep(0., uField.w, uRise - up); o = vec4(clamp(col, 0., 1.) * lit, 0.);
+  }` });
+const cellScene = new THREE.Scene(), outScene = new THREE.Scene(); cellScene.add(new THREE.Mesh(quadGeo, cellMat)); { const m = new THREE.Mesh(quadGeo, outMat); m.frustumCulled = false; outScene.add(m); }
+let sand = null, cw, ch, cols, rows_, fontPx, rtScene, rtCells;
+function buildAtlas() {
+  const c = document.createElement('canvas'); c.width = cw * GLYPHS.length; c.height = ch;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#000'; g.fillRect(0, 0, c.width, ch); g.fillStyle = '#fff';
+  g.font = `700 ${fontPx}px ui-monospace, "Roboto Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace`;
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+  const shape = new Float32Array(GLYPHS.length * 8);
+  let top = 0;
+  [...GLYPHS].forEach((s, i) => {
+    g.save(); g.beginPath(); g.rect(i * cw, 0, cw, ch); g.clip(); g.fillText(s, (i + 0.5) * cw, ch * 0.78); g.restore();
+    const d = g.getImageData(i * cw, 0, cw, ch).data, z = [0, 0, 0, 0, 0, 0], n = [0, 0, 0, 0, 0, 0];
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+      const k = Math.min(2, Math.floor((ch - 1 - y) / ch * 3)) * 2 + (x >= cw / 2 ? 1 : 0);
+      z[k] += d[(y * cw + x) * 4] / 255; n[k]++;
+    }
+    for (let k = 0; k < 6; k++) { const v = z[k] / n[k]; top = Math.max(top, v); shape[i * 8 + (k < 3 ? k : k + 1)] = v; }
+  });
+  for (let i = 0; i < shape.length; i++) shape[i] /= top * 0.86;
+  const s = new THREE.DataTexture(shape, 2, GLYPHS.length, THREE.RGBAFormat, THREE.FloatType); s.needsUpdate = true;
+  const a = new THREE.CanvasTexture(c); a.minFilter = a.magFilter = THREE.NearestFilter; a.generateMipmaps = false;
+  cellMat.uniforms.uShape.value?.dispose(); outMat.uniforms.uAtlas.value?.dispose();
+  cellMat.uniforms.uShape.value = s; outMat.uniforms.uAtlas.value = a;
+}
+
+function pack() {
+  const dpr = __flip.dpr(), u = Math.max(Math.min(W, H * .72) / num('cols', 116), 3.2); cw = Math.round(u * dpr); ch = Math.round(u * 1.72 * dpr); fontPx = u * 1.72 * dpr * .98; cols = Math.ceil(W * dpr / cw); rows_ = Math.ceil(H * dpr / ch);
+  rtScene?.dispose(); rtCells?.dispose(); rtScene = new THREE.WebGLRenderTarget(cols * 4, rows_ * 6, { samples: 4, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter }); rtCells = new THREE.WebGLRenderTarget(cols, rows_, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false });
+  cellMat.uniforms.uScene.value = outMat.uniforms.uScene.value = rtScene.texture; cellMat.uniforms.uGrid.value.set(cols, rows_); outMat.uniforms.uGrid.value.set(cols, rows_); outMat.uniforms.uCell.value.set(cw, ch); outMat.uniforms.uCells.value = rtCells.texture; outMat.uniforms.uPx.value = Math.max(1, Math.round(dpr * .5)); buildAtlas();
+  aim(0); const foot = (1 - _p.set(0, 0, .15).project(camera).y) / 2 * H, head = (1 - _p.set(0, .19, -.12).project(camera).y) / 2 * H, half = Math.min(W, H * .72) * .47, slope = .34; field.value.set(W / 2 * dpr, (H - foot) * dpr, slope, 34 * dpr); rise.top = (foot - head + slope * half + 60) * dpr; rise.low = -40 * dpr;
+  // a few hundred letters drift down, each to the spot that is just about to light
+  const r = rng(23), N = num('flakes', 340), pos = new Float32Array(N * 3), rnd = new Float32Array(N * 4), at = new Float32Array(N * 2); for (let i = 0; i < N; i++) { const q = i / N, x = W / 2 + (r() + r() - 1) * half * (1.05 - .35 * q), y = Math.max(head, foot - q * (foot - head) * 1.02 + slope * Math.abs(x - W / 2) * .9 * q); pos.set([x, Math.min(foot, y), 0], i * 3); for (let k = 0; k < 4; k++) rnd[i * 4 + k] = r(); at[i * 2] = T.first + q * (T.crash - T.first); at[i * 2 + 1] = 7 + r() * (GLYPHS.length - 8) | 0; }
+  const g = new THREE.BufferGeometry(); for (const [k, v, n] of [['position', pos, 3], ['rnd', rnd, 4], ['at', at, 2]]) g.setAttribute(k, new THREE.BufferAttribute(v, n)); g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e5);
+  const S = 64, cv = document.createElement('canvas'); cv.width = S * GLYPHS.length; cv.height = S; const x = cv.getContext('2d'); x.font = '600 46px ui-monospace, "Roboto Mono", "DejaVu Sans Mono", monospace'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillStyle = '#fff'; [...GLYPHS].forEach((c, i) => x.fillText(c, (i + .5) * S, S * .52)); const tex = new THREE.CanvasTexture(cv); tex.generateMipmaps = false; tex.minFilter = THREE.LinearFilter;
+  if (sand) sand.geometry.dispose();
+  sand = new THREE.Points(g, new THREE.ShaderMaterial({ transparent: true, depthTest: false, depthWrite: false, defines: { NG: GLYPHS.length + '.' }, uniforms: { uT: { value: 0 }, uSrc: { value: new THREE.Vector3(W / 2, .355 * H, .1 * W) }, uRes: { value: new THREE.Vector2(W, H) }, uDown: { value: 0 }, uPx: { value: dpr }, uTex: { value: tex } },
+    vertexShader: `attribute vec4 rnd; attribute vec2 at; uniform float uT, uDown, uPx; uniform vec3 uSrc; uniform vec2 uRes; varying float vA, vG, vR;
+      void main() { float dur = .95 + .55 * rnd.y, t = (uT - at.x) / dur + 1., s = clamp(t, 0., 1.); vec2 a = vec2(uSrc.x + (rnd.x * 2. - 1.) * uSrc.z * .9, uSrc.y), p = vec2(mix(a.x, position.x, smoothstep(0., 1., s)), mix(a.y, position.y, s * (.35 + .65 * s))); p.x += sin(uT * (1.6 + rnd.z) + rnd.w * 40.) * 7. * sin(s * 3.1416);
+        vA = smoothstep(0., .10, t) * (1. - smoothstep(1., 1.28, t)) * (.45 + .5 * rnd.z) ; vG = at.y; vR = (rnd.w - .5) * 2.4 + (rnd.x - .5) * 3. * s; p.y += uDown; gl_Position = vec4(p.x / uRes.x * 2. - 1., 1. - p.y / uRes.y * 2., 0., 1.); gl_PointSize = (8. + 9. * rnd.z * rnd.z) * uPx; if (vA < .01) gl_Position = vec4(9.); }`,
+    fragmentShader: `uniform sampler2D uTex; varying float vA, vG, vR; void main() { vec2 c = (gl_PointCoord - .5) * 1.35; c = mat2(cos(vR), -sin(vR), sin(vR), cos(vR)) * c + .5; if (min(c.x, c.y) < 0. || max(c.x, c.y) > 1.) discard; float a = texture2D(uTex, vec2((vG + c.x) / NG, 1. - c.y)).a * vA; gl_FragColor = vec4(vec3(1., .965, .935), a); }` }));
+  sand.frustumCulled = false; dust.clear(); dust.add(sand); window.__cells = N;
+}
+const dust = new THREE.Scene();
+function paintAll() {
+  const dpr = renderer.getPixelRatio(), up = CLIMB - climb(clock), shown = paper.visible, w = cols * cw / dpr, h = rows_ * ch / dpr;
+  paper.visible = false; bones.forEach(o => { o.material = o.paint; }); camera.setViewOffset(W, H, 0, -base - up * H - (h - H), w, h); camera.updateMatrixWorld(); renderer.setRenderTarget(rtScene); renderer.clear(); renderer.render(scene, camera); renderer.setRenderTarget(rtCells); renderer.render(cellScene, quadCam); renderer.setRenderTarget(null);
+  rise.value = rise.low + (rise.top - rise.low) * clamp((clock - T.first + .1) / (T.crash - T.first + .35)) ** .9;
+  renderer.autoClear = false; renderer.clear(); renderer.render(outScene, quadCam); aim(up);
+  if (shown) { renderer.clearDepth(); paper.visible = true; bones.forEach(o => { o.material = HUSH; }); renderer.render(scene, camera); }
+  paper.visible = shown; if (clock < T.crash + 1) renderer.render(dust, camera); renderer.autoClear = true;
+}
+
+// ---------- sequence ----------
+let clock = 0, live = false; const waiters = [], wait = s => new Promise(res => waiters.push({ at: clock + s, res })), until = t => wait(t - clock);
+function release() { for (let i = waiters.length - 1; i >= 0; i--) if (clock >= waiters[i].at) waiters.splice(i, 1)[0].res(); }
+async function run() {
+  await until(T.pour); sfx.pour(T.crash - T.pour); await until(T.first); while (clock < T.crash - .05) { sfx.key(.10 + .10 * Math.random()); await wait(.05 + .07 * Math.random()); } await until(T.solid[0]); sfx.key(1); sfx.feed(.5, 9);
+  await until(T.paper); paper.visible = true; topY = -.004; bendPaper(); sfx.feed(.7, 12); feedTo(TOP_M + .004, .7);
+  await wait(.55); sfx.ret(.3); carriageTo(rows[0].cells[0].x, .4); await until(T.type);
+  for (let L = 0; L < rows.length; L++) {
+    if (L) { const d = rows[L].cells.length ? .42 : .16; feedTo(TOP_M + .004 + L * LINE_H, d * .7); if (rows[L].cells.length) { sfx.ret(d * .7); carriageTo(rows[L].cells[0].x, d * .85); } else sfx.feed(.1, 2); await wait(d); }
+    for (const [i, c] of rows[L].cells.entries()) {
+      if (c.ch !== '　' && c.ch !== ' ') { const k = keyFor(/[a-z0-9]/i.test(c.ch) ? c.ch : 'ASDFGHJKLQWERTYUIOPZXCVBNM'[c.ch.charCodeAt(0) * 7 % 26]); if (k) press(k); sfx.key(.8 + Math.random() * .3); strike(c, L); } else { press(spacebar, .003); sfx.space(); }
+      const nx = rows[L].cells[i + 1]; carriageTo(nx ? nx.x : c.x + FONT_PX, .06); await wait((/[，、。；：.]/.test(c.ch) ? .30 : /[\x20-\x7e]/.test(c.ch) ? .10 : .13 + Math.random() * .06) * HASTE);
+    }
+  }
+  sfx.ding(); await wait(.5); sfx.ret(.35); carriageTo(CW / 2, .5); await wait(.5); sfx.feed(.9, 10); feedTo(TOP_M + rows.length * LINE_H + .022, 1.1); await wait(1.3); window.__note.done = true; ask();
+}
+// ---------- one more sheet, for the machine that read along ----------
+const slips = window.__slips || []; let asked = null, busy = false;
+async function ask() {
+  if (!slips.length && all.length < 2) return; for (const s of slips) await s.ready(); asked = document.createElement('div'); asked.id = 'slipask';
+  let who = slips[0]; const btn = (t, c, f) => { const b = document.createElement('button'); b.textContent = t; b.className = c; b.onclick = f; asked.append(b); return b; }, go = () => { audioInit(); give(undefined, who); };
+  if (!slips.length); else if (slips.length < 2) btn('给' + who.to + '也打一张', '', go);
+  else { btn('给', 'say', go); const m = btn('', 'slipname', () => __slipchoose(m, slips.map(s => s.to), who.to, t => { who = slips.find(s => s.to === t); name(); })), name = () => { m.textContent = who.to; m.append(document.createElement('i')); }; name(); btn('也打一张', 'say', go); }
+  if (all.length > 1) { const n = (turnOf + 1) % all.length; btn(all[n].from + '也写了一封', '', () => { try { sessionStorage.yearLetter = n; } catch { } __flip.root.go(5); }); }
+  document.body.append(asked); void asked.offsetWidth; asked.classList.add('on');
+}
+async function give(still, s = slips[0]) {
+  if (!asked || busy) return; busy = true; asked.classList.remove('on');
+  if (paper.visible) { carriageTo(CW / 2, .3); sfx.feed(.5, 14); feedTo(PH + .30, .62); await wait(.75); paper.visible = false; } await wait(.35);
+  const caps = [...keyMap.values()], half = PW * .40, at = x => { _p.set(x, TYPE.y, TYPE.z).project(camera); return [(_p.x + 1) / 2 * W, (1 - _p.y) / 2 * H]; };
+  await s.print({ still, more: slips.filter(o => o !== s).map(o => [o.to, () => { audioInit(); give(undefined, o); }]), mouth() { const [a, y] = at(-half), [c] = at(half); return { x: (a + c) / 2, y, w: c - a }; }, tear() { sfx.rush(.12); sfx.ding(); },
+    tick(i) { press(caps[i * 7 % caps.length]); if (i < 9 || i % 2) sfx.key(.45 + Math.random() * .25); if (i % 3 === 0) sfx.feed(.05, 1); platen.rotateOnWorldAxis(_p.set(1, 0, 0), -.32); } }); busy = false;
+}
+function step(dt) {
+  clock += dt; release(); mech(); updateKeys(); aim(CLIMB - climb(clock));
+  const s = smooth(...T.solid, clock); for (const l of lamps) l.intensity = l.full * s * (1 + .35 * smooth(T.solid[0], T.solid[1], clock) * (1 - smooth(T.solid[1] - .2, T.solid[1] + 1.1, clock))); scene.environmentIntensity = .07 * s; const u = sand.material.uniforms; u.uT.value = clock; u.uDown.value = (CLIMB - climb(clock)) * H;
+}
+const draw = paintAll;
+// x, y: the middle of the heap's front lip on the page above, half: how wide it is there (css px)
+function begin(x = W * .45, y = H * .955, half = W * .30) {
+  aim(0); sand.material.uniforms.uSrc.value.set(x, y - CLIMB * H, half); live = true; clock = 0; last = performance.now(); run(); if (!STILL) requestAnimationFrame(frame);
+}
+let last = 0;
+function frame(now) { const real = (now - last) / 1000, dt = clamp(real, 0, .05); last = now; if (clock > T.type && __flip.pace(real) === 'coarser') resize(); step(dt); draw(); requestAnimationFrame(frame); }
+addEventListener('resize', resize);
+window.__note = { give, ready: false, done: false, T, climb, spent, begin, audio: audioInit, clock: () => clock, draw, async advance(s) { while (s > 1e-6) { const d = Math.min(1 / 40, s); step(d); s -= d; for (let i = 0; i < 12; i++) await null; } draw(); } };
+(async () => {
+  resize(); await Promise.all([loadModel(), document.fonts.load(FONT, '2026').catch(() => 0), document.fonts.load(FONT, LINES.join('')).catch(() => 0)]); model.traverse(o => { if (o.isMesh) { bones.push(o); o.paint = paint(o.material.name); o.renderOrder = -1; } }); layout(); pack(); carriage.add(paper); aim(0);
+  paper.visible = true; topY = .03; bendPaper(); for (const l of lamps) l.intensity = 1e-4; draw(); paper.visible = false; for (const l of lamps) l.intensity = 0; draw();
+  window.__note.ready = true; if (!JOIN) { addEventListener('pointerup', audioInit); if (__flip.inside) audioInit(); begin(); }
+})();
+</script>
+</body>
+</html>

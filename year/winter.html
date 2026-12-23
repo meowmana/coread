@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>年度报告</title>
+<style>
+  @font-face { font-family: Elite; src: url(fonts/special-elite.woff2) format("woff2"); font-display: block; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; }
+  #air { pointer-events: none; }
+  html.join, html.join body { background: transparent; }
+  #next { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: none; visibility: hidden; }
+  #next.on { visibility: visible; pointer-events: auto; }
+  :root { --name: #f3dc9a; --num: #e0454c; --ink: #eaf1f8; }
+</style>
+<link rel="stylesheet" href="year.css">
+<script src="year.js"></script>
+<script type="importmap">{ "imports": { "three": "./vendor/three.module.min.js" } }</script>
+<script src="bgm.js"></script>
+<script src="flip.js"></script>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="copy" class="mid on">
+  <div class="season">Winter</div>
+  <div class="big"><p class="lead">夹着书签的，还有</p><p class="n"><b>5</b><span>本书</span></p></div>
+  <div class="sub">《某某》停在 <i>62%</i><br>不急，明年接着读</div>
+</div>
+<script>yearFill('winter')</script>
+<style>#next { visibility: visible; opacity: 0; } #next.on { opacity: 1; } #more { position: fixed; left: 0; right: 0; top: 62%; text-align: center; color: #9db4c8; font: 300 12px/1 "Noto Sans SC", "PingFang SC", sans-serif; letter-spacing: .14em; opacity: 0; transition: opacity 1.6s ease; pointer-events: none; } #more.on { opacity: .9; }</style>
+<script type="module">
+import * as THREE from 'three';
+const Q = new URLSearchParams(location.search), JOIN = Q.has('join'), num = (k, d) => Number(Q.get(k) ?? d);
+function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rnd = rng(20261015), lerp = (a, b, t) => a + (b - a) * t;
+const glc = document.getElementById('gl'), copy = document.getElementById('copy'); if (JOIN) { document.documentElement.classList.add('join'); copy.classList.remove('on'); }
+const renderer = new THREE.WebGLRenderer({ canvas: glc, antialias: false, alpha: true, preserveDrawingBuffer: true });
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace; renderer.setClearColor(0, 0);
+
+const GLYPHS = " .'`,:;-_~^\"/\\!()<>irtjvxczsoeayYLTVXO0*+=%#&8@$";
+
+const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quadGeo = new THREE.PlaneGeometry(2, 2), quadVS = 'void main() { gl_Position = vec4(position.xy, 0., 1.); }';
+const NOISE = /* glsl */`
+  float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  float soft(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f); return mix(mix(hash(i), hash(i + vec2(1., 0.)), f.x), mix(hash(i + vec2(0., 1.)), hash(i + 1.), f.x), f.y); }
+  float blob(vec2 p, vec2 c, vec2 r) { p = (p - c) / r; return exp(-dot(p, p)); }
+`;
+
+// red = how much a pale letter is wanted here, green = a dark one
+const cellMat = new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, depthTest: false, defines: { NG: GLYPHS.length },
+  uniforms: { uScene: { value: null }, uInk: { value: null }, uGrid: { value: new THREE.Vector2() }, uShape: { value: null } }, vertexShader: quadVS, fragmentShader: /* glsl */`
+  precision highp float; uniform sampler2D uScene, uInk, uShape; uniform vec2 uGrid; out vec4 o;
+  void main() {
+    vec2 cell = floor(gl_FragCoord.xy); float z[6]; vec3 sum = vec3(0.); float mx = 0., ws = 0., lt = 0., dk = 0.;
+    for (int j = 0; j < 3; j++) for (int i = 0; i < 2; i++) {
+      vec2 p = (cell + vec2((float(i) + .5) / 2., (float(j) + .5) / 3.)) / uGrid; vec4 q = textureLod(uScene, p, 1.), k = textureLod(uInk, p, 0.);
+      float l = max(k.r, k.g); lt += k.r; dk += k.g; z[j * 2 + i] = l; mx = max(mx, l); sum += q.rgb / max(q.a, .02) * (l + .02); ws += l + .02;
+    }
+    if (mx < .07) { o = vec4(0.); return; }
+    vec3 col = sum / ws; for (int i = 0; i < 6; i++) z[i] = pow(z[i] / mx, 1.9) * pow(mx, 1.05);
+    float best = 1e9; int id = 0;
+    for (int g = 1; g < NG; g++) {
+      vec3 a = texelFetch(uShape, ivec2(0, g), 0).rgb, b = texelFetch(uShape, ivec2(1, g), 0).rgb; float d = 0.;
+      d += dot(a - vec3(z[0], z[1], z[2]), a - vec3(z[0], z[1], z[2])) + dot(b - vec3(z[3], z[4], z[5]), b - vec3(z[3], z[4], z[5]));
+      d += .13 * (.3 + mx) * fract(sin(dot(cell, vec2(12.9898, 78.233)) + float(g) * 3.7) * 43758.5);
+      if (d < best) { best = d; id = g; }
+    }
+    vec3 pale = mix(col / max(max(col.r, col.g), col.b), vec3(1., .985, .920), .60), deep = pow(col, vec3(2.4)) * .86;
+    o = vec4(lt >= dk ? pale : deep, float(id) / 255.);
+    float hi = max(max(col.r, col.g), col.b), red = smoothstep(.45, .75, (hi - min(min(col.r, col.g), col.b)) / max(hi, .02)) * step(col.b, col.r);
+    o.rgb = mix(o.rgb, clamp(col * 1.30 + vec3(.150, .085, .060) + .16 * hi * vec3(.4, 1., .7), 0., 1.), red);
+  }` });
+const skyMat = new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, depthTest: false, uniforms: { uRes: { value: new THREE.Vector2() } }, vertexShader: quadVS, fragmentShader: /* glsl */`
+  precision highp float; uniform vec2 uRes; out vec4 o; ${NOISE}
+  float air = 1.;   // how much open sky is left here; the stars read it
+  void main() {
+    vec2 px = gl_FragCoord.xy, uv = px / uRes, w = uv + .013 * (vec2(hash(px + 5.), hash(px + 91.)) - .5);
+    vec2 q = w + vec2(.14, .050) * (vec2(soft(uv * vec2(2.1, 3.0) + 23.), soft(uv * vec2(2.3, 3.2) + 57.)) - .5);
+    // only sky and snow, and no line where one turns into the other
+    vec3 c = mix(vec3(.800, .745, .800), vec3(.520, .640, .770), smoothstep(.43, .60, q.y)); c = mix(c, vec3(.300, .450, .640), smoothstep(.55, .78, q.y)); c = mix(c, vec3(.150, .265, .455), smoothstep(.72, 1.0, q.y));
+    c = mix(c, vec3(.870, .770, .790), .55 * blob(q, vec2(.66, .47), vec2(.55, .060)));
+    vec2 g = w * vec2(1., uRes.y / uRes.x); float n = .62 * soft(g * vec2(1.2, 3.4) + 4.) + .38 * soft(g * vec2(3.1, 8.5) + 13.), down = (.445 + .018 * sin(uv.x * 2.8 + .6) - w.y) / .445;
+    vec3 s = mix(vec3(.745, .770, .860), vec3(.560, .680, .830), smoothstep(.05, .40, down)); s = mix(s, vec3(.330, .470, .680), smoothstep(.35, 1.05, down)); s *= .90 + .20 * smoothstep(.25, .75, n); s = mix(s, vec3(.500, .610, .800), .35 * smoothstep(.62, .30, n));
+    c = mix(c, s, smoothstep(-.10, .12, down));
+    air = smoothstep(.47, .60, uv.y); o = vec4(c, air);
+  }` });
+const outMat = new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, depthTest: false,
+  uniforms: { uFall: { value: -1 }, uFlurry: { value: 0 }, uBird: { value: null }, uStar: { value: null }, uBake: { value: 0 }, uMore: { value: 1 }, uDark: { value: 0 }, uSky: { value: null }, uCells: { value: null }, uAtlas: { value: null }, uScene: { value: null }, uText: { value: null }, uCell: { value: new THREE.Vector2() }, uGrid: { value: new THREE.Vector2() }, uPx: { value: 1 }, uDpr: { value: 1 }, uCard: { value: new THREE.Vector4() }, uRes: { value: new THREE.Vector2() }, uTime: { value: 0 }, uSway: { value: 1 }, uInk: { value: null }, uJoin: { value: JOIN ? 1 : 0 }, uBloom: { value: Array.from({ length: 6 }, () => new THREE.Vector3(0, 0, 1e6)) } },
+  vertexShader: quadVS, fragmentShader: /* glsl */`
+  precision highp float; uniform float uTime, uSway, uJoin; uniform sampler2D uInk; uniform vec3 uBloom[6]; uniform float uFall, uFlurry, uBake, uMore, uDark; uniform sampler2D uBird, uStar, uCells, uAtlas, uScene, uSky, uText; uniform vec2 uCell, uGrid, uRes; uniform vec4 uCard; uniform float uPx, uDpr; out vec4 o; ${NOISE}
+  vec3 wood(vec2 p) {
+    vec2 u = p / uRes; float k = uDpr * uSway * smoothstep(.40, .62, u.y);
+    p += k * vec2(2.6 * sin(uTime * .83 + u.y * 9. + u.x * 5.) + 1.3 * sin(uTime * 1.71 + u.y * 23. - u.x * 11.), 1.5 * sin(uTime * 1.13 + u.x * 13. + u.y * 6.));
+    vec3 c = texelFetch(uSky, ivec2(clamp(p, vec2(0.), uRes - 1.)), 0).rgb; vec2 h = (u - vec2(.42, .17)) * vec2(1., uRes.y / uRes.x) + .10 * (vec2(hash(p + 5.), hash(p + 91.)) - .5);
+    float n = .10 * (soft(u * vec2(2.1, 3.3) + 9.) - .5); c = mix(c, c * c * vec3(.105, .200, .400), smoothstep(0., 1., uDark * 1.75 - .62 * (1. - u.y) + n * smoothstep(0., .2, uDark)));
+    return c * (1. - smoothstep(0., 1., (uDark - .50) / .50 * 1.75 - .75 * exp(-dot(h, h) / .55)));
+  }
+  vec3 behind(vec2 p, vec2 full) { vec4 q = textureLod(uScene, p / full, 2.); return mix(wood(p), q.rgb / max(q.a, .02), q.a); }
+  float flake(vec2 px, float k, float many, float big) {
+    float S = 44. + 30. * k; vec2 p = px / uDpr + vec2(-uTime * (3. + 2.5 * k) + 10. * sin(uTime * .35 + px.y / uDpr * .008 + k * 2.), uTime * (11. + 9. * k)), b = floor(p / S); vec4 h = vec4(hash(b + k * 31. + 3.), hash(b + k * 31. + 19.), hash(b + k * 31. + 47.), hash(b + k * 31. + 71.));
+    if (h.z > many) return 0.; vec2 at = (b + .5 + .5 * (h.xy - .5) + .16 * vec2(sin(uTime * (.7 + h.w) + h.x * 40.), cos(uTime * (.5 + h.y) + h.w * 40.))) * S; float R = (.9 + .75 * k) * (.7 + .8 * h.w);
+    R *= big; return smoothstep(R, R * .25, distance(p, at) + 1.1 * (hash(px + 23.) - .5));
+  }
+  // pinpricks: they come out as it darkens and then keep still
+  vec4 stars(vec2 px) {
+    vec4 best = vec4(0.);
+    for (int L = 0; L < 2; L++) {
+      float B = uDpr * (L == 0 ? 13. : 34.), R = uDpr * (L == 0 ? .55 : .85); vec2 b = floor(px / B), s = b + float(L) * 57. + 11., at = (b + .15 + .7 * vec2(hash(s + 3.), hash(s + 17.))) * B, u = at / uRes;
+      float along = u.y - .735 - .46 * (u.x - .5), milk = exp(-along * along / .0060) * (.4 + 1.1 * soft(u * vec2(7., 13.) + 31.)), h = hash(s + 29.), m = hash(s + 53.);
+      if (h > (L == 0 ? .10 + .45 * milk : .16)) continue;
+      float ink = smoothstep(R + .5, R - .5, distance(px, at)) * (L == 0 ? .22 + .40 * m * m : .40 + .45 * m) * mix(.45, 1., smoothstep(.58, .74, u.y));
+      if (ink > best.a) best = vec4(step(.66, hash(s + 67.)), hash(s + 71.), 0., ink);
+    }
+    return best;
+  }
+  void main() {
+    if (uBake > .5) { vec4 z = stars(gl_FragCoord.xy); o = vec4(z.r, z.a, z.g, 1.); return; }
+    vec2 px = gl_FragCoord.xy, c = floor(px / uCell), f = floor(px - c * uCell), full = uGrid * uCell;
+    vec4 k = texelFetch(uCells, ivec2(c), 0);
+    float a = texelFetch(uAtlas, ivec2(floor(k.a * 255. + .5) * uCell.x + f.x, f.y), 0).r;
+    float cover = 1., bloom = 1.;
+    if (uJoin > .5) {   // laid over the night: day spreads from wherever a leaf has touched down, the leaves themselves show before it
+      vec2 w = px / uRes.x + .09 * (vec2(hash(px + 5.), hash(px + 91.)) - .5); float f = -9.;
+      f = uFall - w.y * uRes.x / uRes.y + .34 * (.6 * soft(w * 3.1 + 11.) + .4 * soft(w * 7.3 + 40.) - .5); bloom = smoothstep(0., .30, f);
+      float alone = 0.; for (int L = 0; L < 3; L++) alone = max(alone, flake(px, float(L), 1., 1.7)); alone *= uFlurry;
+      cover = max(bloom, alone); if (cover < .004) { o = vec4(0.); return; }
+    }
+    float ra = hash(px + 3.) * 6.283, rr = hash(px + 29.); rr = rr * rr * uCell.x * 2.1;
+    vec4 under = textureLod(uScene, (px + vec2(cos(ra), sin(ra)) * rr) / full, .6), halo = vec4(0.);
+    for (int i = 0; i < 10; i++) { float t = (float(i) + hash(px + 61.)) * 2.4, d = sqrt((float(i) + .5) / 10.) * uCell.x * 8.; halo += textureLod(uScene, (px + vec2(cos(t), sin(t)) * d) / full, 4.); }
+    halo /= 10.;
+    vec3 bg = wood(px); float open_ = texelFetch(uSky, ivec2(px), 0).a, dim = 1.; vec3 glow = vec3(0.);
+    if (open_ > .01) {
+      vec2 a = px / uRes.x + .15 * (vec2(hash(px + 5.), hash(px + 91.)) - .5), v = vec2(soft(a * 1.5 + vec2(uTime * 0.158, -uTime * 0.084)), soft(a * 1.7 + vec2(-uTime * 0.116, uTime * 0.105) + 9.)) - .5; v += .35 * (vec2(soft(a * 3.4 + uTime * 0.126 + 21.), soft(a * 3.1 - uTime * 0.147 + 33.)) - .5); vec2 b = a + .60 * v;
+      float fold = .62 * soft(vec2(b.x * 1.5 - uTime * 0.179, (b.y - b.x * .55) * 2.5 + 4.)) + .38 * soft(vec2(b.x * 3.4 + uTime * 0.231, (b.y - b.x * .55) * 4.9 + 17.)), u = px.y / uRes.y;
+      float veil = smoothstep(.26, .92, fold) * smoothstep(.52, .68, u) * mix(1., .55, smoothstep(.80, 1., u)) * open_;
+      glow = veil * mix(vec3(.10, .31, .38), vec3(.22, .25, .46), smoothstep(.30, .75, soft(b * 2.3 + 40. + uTime * 0.063))) * .85; dim = 1. - .22 * open_ * smoothstep(.46, .18, fold) * smoothstep(.55, .75, u);
+    }
+    bg = mix(bg, mix(halo.rgb / max(halo.a, .02), vec3(1.), .25), halo.a * .45);
+    bg = mix(bg, under.rgb / max(under.a, .02), under.a * .94);
+    // behind the words the wood drifts out of focus; there must be no edge to find
+    vec2 e = max(abs(px - uCard.xy) - uCard.zw + 46. * uDpr, 0.); float mist = 1. - smoothstep(0., 1., (length(e) + (soft(px / (46. * uDpr)) - .5) * 44. * uDpr) / (104. * uDpr)); mist *= bloom;
+    if (mist > .004) {
+      vec3 g = vec3(0.); for (int i = 0; i < 18; i++) { float t = (float(i) + hash(px + 71.)) * 2.4, d = sqrt((float(i) + hash(px + 37.)) / 18.) * 38. * uDpr * mist; g += behind(px + vec2(cos(t), sin(t)) * d, full); }
+      bg = mix(bg, mix(g / 18., wood(uCard.xy) * .8, .45 * mist), smoothstep(0., .25, mist)); a *= 1. - smoothstep(.1, .6, mist);
+    }
+    float night = smoothstep(.16, .50, uDark), gone = 1. - smoothstep(.80, 1., uDark); bg = bg * mix(1., dim, night) + night * gone * glow * (1. - .45 * mist);
+    vec4 tx = texture(uText, (px + vec2(cos(ra), sin(ra)) * hash(px + 7.) * .9) / uRes); bg = mix(bg, tx.rgb / max(tx.a, .02), tx.a * .86 * (1. - smoothstep(.93, 1., uDark)));
+    a *= .92; vec4 sq = texelFetch(uStar, ivec2(px), 0); sq.g *= smoothstep(.3, .8, open_) * night * gone; float wake = smoothstep(sq.b - .06, sq.b + .06, uMore); vec4 st = vec4(mix(vec3(.740, .880, 1.), vec3(1., .955, .840), sq.r), sq.g * wake); st.a *= (1. - smoothstep(.25, .95, mist)) * (1. - smoothstep(0., .3, under.a)); vec3 col = mix(mix(bg, st.rgb, st.a), k.rgb, a);
+    // the swallows: made of small letters, and lit from inside
+    vec4 lit = vec4(0.); for (int i = 0; i < 12; i++) { float t = (float(i) + hash(px + 83.)) * 2.4, d = sqrt((float(i) + hash(px + 97.)) / 12.) * 26. * uDpr; lit += textureLod(uBird, (px + vec2(cos(t), sin(t)) * d) / uRes, 2.5) * exp(-d / (13. * uDpr)); }
+    col += lit.rgb / 12. * 2.0;
+    vec4 bd = textureLod(uBird, (px + vec2(cos(ra), sin(ra)) * hash(px + 9.) * .35 * uDpr) / uRes, 0.); if (bd.a > .02) { vec2 z = uCell * .62, b2 = floor(px / z), f2 = floor((px - b2 * z) / .62); float q = texelFetch(uAtlas, ivec2((20. + floor(hash(b2 + 5.) * 19.)) * uCell.x + f2.x, f2.y), 0).r; col = mix(col, bd.rgb / bd.a * mix(.92, 1.45, q), bd.a * .95); }
+    {   // ground wind: loose powder smoking along the snow, behind the apple and across its feet
+      vec2 s = px / uRes.x + .05 * (vec2(hash(px + 5.), hash(px + 91.)) - .5); float y = px.y / uRes.y, t = uTime, n = soft(vec2(s.x * 2.2 - t * .34, s.y * 8. + .5 * sin(s.x * 3. + t * .3))) * .6 + soft(vec2(s.x * 5.5 - t * .62, s.y * 19. + 7.)) * .4;
+      float smoke = gone * (1. - .6 * night) * smoothstep(.46, .86, n), solid_ = smoothstep(.2, .8, under.a);
+      col = mix(col, vec3(.560, .720, .880), smoke * (.42 * exp(-pow((y - .335) / .085, 2.)) * (1. - .85 * solid_) + .34 * exp(-pow((y - .085) / .055, 2.))));
+      col = mix(col, vec3(.150, .300, .460), .16 * solid_ * smoothstep(.30, .08, y));
+    }
+    for (int L = 0; L < 3; L++) {
+      float k = float(L); col = mix(col, vec3(.860, .940, 1.), flake(px, k, .50, 1.) * gone * (.72 - .14 * k) * (1. - .7 * mist));
+    }
+    vec2 gp = floor(px / uPx); float g = hash(gp) + hash(gp + 41.) - 1.;
+    col += (g * .080 + (vec3(hash(gp + 7.), hash(gp + 19.), hash(gp + 53.)) - .5) * .055) * (1. - .6 * a) * mix(.30, 1., gone);
+    col = mix(col, vec3(.930, .970, 1.), uJoin * max(1. - bloom, 0.) * .85);
+    o = vec4(clamp(col, 0., 1.) * cover, cover);
+  }` });
+
+// ---------- the apple; 1 wide, turning about y, hung over the snow ----------
+const HANG = num('hang', .475), START = .16, TURN = num('turn', .47), scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(num('fov', 26), 1, .1, 60);
+const U = { uPass: { value: 0 }, uCut: { value: 0 }, uMelt: { value: 0 }, uDark: { value: 0 }, uDrain: { value: 0 }, uLift: { value: 0 } };
+const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z), clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v)), ease = (a, b, v) => { v = clamp((v - a) / (b - a)); return v * v * (3 - 2 * v); };
+function skin(f, th, k = 1) {   // f runs from the stem (0) to the foot (PI)
+  const r = .505 * Math.sin(f) * (1 + .17 * Math.cos(f)) * (1 + .018 * Math.cos(5 * th) * ease(1.2, 3, f)), y = .555 * Math.cos(f) - .185 * Math.exp(-Math.pow(f / .43, 2)) + .10 * Math.exp(-Math.pow((Math.PI - f) / .34, 2));
+  return V3(r * Math.cos(th) * k, y * k + HANG, r * Math.sin(th) * k);
+}
+function skinN(f, th) { const e = .01, a = skin(f + e, th).sub(skin(f - e, th)), b = skin(f, th + e).sub(skin(f, th - e)); return b.cross(a).normalize(); }
+const opts = { glslVersion: THREE.GLSL3, side: THREE.DoubleSide, transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor };
+const LIGHT = /* glsl */`const vec3 SUN = vec3(-.66, .66, .30); vec3 eyeTo; float lamb(vec3 n) { return clamp(dot(n, normalize(SUN)) * .62 + .40, 0., 1.); }`;
+const VS = /* glsl */`in vec3 nrm; in vec4 at; uniform float uSpin, uBody, uMelt, uDrain, uLift; out vec3 vN, vW; out vec4 vA; ${NOISE}
+  float heap(vec2 p) { float r = length(p); vec2 a = p - vec2(.30, .06), b = p + vec2(.27, -.10); return .235 * exp(-r * r / .15) + .105 * exp(-dot(a, a) / .055) + .080 * exp(-dot(b, b) / .065) + .060 * exp(-r * r / .50) - .040 + (.050 * (soft(p * 4.3 + 3.) - .5) + .022 * (soft(p * 11. + 7.) - .5)) * exp(-r * r / .30); }
+  // running out underneath: a crater opens over the hole and the slopes slide in after it
+  float left_(vec2 p) { float r = length(p), d = uDrain; return min(heap(p) * (1. - .55 * d * d), .62 * r + .40 - 1.02 * d - .10 * step(.001, d) * exp(-r * r / .02)); }
+  void main() {
+    float c = cos(uSpin), s = sin(uSpin); mat3 R = mat3(c, 0., -s, 0., 1., 0., s, 0., c); vec3 w = R * position, n = R * nrm;
+    if (uBody > .5 && uMelt > 0.) {   // the flesh slumps into a small heap of snow
+      if (uBody < 1.5) { float m = smoothstep(0., 1., uMelt * 1.2 - .2 * soft(w.xz * 3.1 + 5.)); float f = at.z > 0. ? at.z : at.x; vec2 q = mix(w.xz * (1. + .16 * sin(3.14159 * m)), normalize(w.xz + 1e-5) * 1.05 * pow(f / 3.14159, .9), m); float e = .02, h = left_(q); vec3 hn = normalize(vec3(h - left_(q + vec2(e, 0.)), e, h - left_(q + vec2(0., e)))); q *= 1. - .45 * uDrain * uDrain; w = vec3(q.x, mix(w.y, h, m), q.y); n = normalize(mix(n, hn, m)); }
+      else { float m = smoothstep(.05, .95, uMelt); w.y -= .63 * m; w.x += (w.y - .1) * .25 * m; w.x += (w.y - .1) * 1.6 * smoothstep(0., .22, uDrain); w.y -= .55 * smoothstep(.02, .30, uDrain); }
+    }
+    w.y += uLift; vN = n; vW = w; vA = at; gl_Position = projectionMatrix * viewMatrix * vec4(w, 1.);
+  }`;
+const SHADE = 'float foot = vA.w < 1.1 ? vW.y - (.004 + .026 * soft(vec2(atan(vW.z, vW.x) * 4., 2.)) + .012 * soft(vW.xz * 40.)) * (1. - smoothstep(0., .3, uMelt)) + 1.5 * smoothstep(.15, .4, uMelt) : 1.; if (foot < 0.) discard; if (uMelt > .01 && vA.w < .1 && vW.y < uMelt * (.004 + .060 * hash(gl_FragCoord.xy))) discard; float drift = .45 * smoothstep(.060, .0, foot + .05 * (soft(vW.xz * 30. + vW.y * 50.) - .5)); const vec3 HEAP = vec3(.440, .620, .800);';
+const groundFS = /* glsl */`precision highp float; uniform float uPass, uMelt, uDark, uAir; in vec3 vN, vW; in vec4 vA; out vec4 o; ${NOISE} ${LIGHT}
+  void main() {
+    if (uPass > .5) discard; vec3 s = normalize(SUN); vec2 d = -normalize(s.xz), p = vW.xz + .05 * (vec2(soft(vW.xz * 6.), soft(vW.xz * 6. + 9.)) - .5), sd = vec2(-d.y, d.x);
+    float reach = length(s.xz) / s.y, far = dot(p, d), sag = smoothstep(.1, .9, uMelt), R = mix(.50, .60, sag); vec2 q = vec2((far - reach * (uAir + mix(${HANG.toFixed(3)}, .06, sag))) / (R / s.y * mix(1., .62, sag)), dot(p, sd) / R);
+    float near = 1. - smoothstep(0., .5, uAir), thrown = (1. - smoothstep(0., 1.8, uAir)) * smoothstep(1.22, .62, length(q)) * mix(1., .55, clamp(far / 1.6, 0., 1.)), touch = near * smoothstep(.62, .34, length(p)), a = max(mix(.72, .50, sag) * thrown, .30 * touch), bank = 0.;
+    float gap = length(p), warm = near * .55 * smoothstep(.16, .52, gap) * exp(-gap * gap / .42) * (1. - .55 * thrown) * smoothstep(1.1, .3, uMelt * 1.6), under = near * smoothstep(.50, .16, gap) * (1. - sag);   // red thrown back onto the snow
+    a = max(a, .90 * under); float out_ = 1. - smoothstep(.70, 1., uDark); vec3 dark = mix(mix(vec3(.170, .270, .470), vec3(.022, .060, .165), smoothstep(.0, .5, uDark)), vec3(.090, .020, .080), .6 * under) * out_; a *= mix(1., .4, 1. - out_); warm *= out_; o = vec4(dark * a, a); o = o * (1. - .55 * warm) + vec4(vec3(.640, .200, .270), 1.) * .55 * warm;
+  }`;
+const fleshFS = /* glsl */`precision highp float; uniform float uPass, uCut, uMelt; in vec3 vN, vW; in vec4 vA; out vec4 o; ${NOISE} ${LIGHT}
+  void main() {
+    ${SHADE} vec3 n = normalize(vN), v = normalize(cameraPosition - vW); float f = vA.x, th = vA.y;
+    float turns = (f - ${START.toFixed(3)}) / ${TURN.toFixed(3)} - th / 6.28318, k = floor(turns), h = fract(turns), s = th + 6.28318 * k;
+    float cap = smoothstep(.20, .13, f), under = smoothstep(.70, 1., h) * step(uCut, s + 6.28318);
+    n = normalize(n + vec3(0., 1., 0.) * (.75 * (h - .5) * (1. - smoothstep(0., .6, uMelt))));   // the flat the knife left on every pass
+    float l = lamb(n) - .10 * smoothstep(.90, 1., h) * (1. - uMelt), rim = pow(1. - max(dot(n, v), 0.), 2.2);
+    float grain = soft(vec2(th * 26., f * 60.)) * .5 + soft(vec2(th * 60., f * 130.)) * .5;
+    vec3 c = mix(vec3(.330, .460, .660), vec3(.900, .880, .830), smoothstep(.12, .48, l)); c = mix(c, vec3(1., .985, .930), smoothstep(.45, .88, l)); c = mix(c, vec3(.985, .930, .690), .32 * smoothstep(.45, .75, grain) * smoothstep(.9, .4, l));
+    c = mix(c, vec3(.930, .610, .560), .62 * under); c = mix(c, vec3(.960, .900, .620), .35 * smoothstep(.10, .0, h)); c = mix(c, vec3(.560, .740, .930), .55 * rim); c = mix(c, vec3(.560, .620, .240), .75 * cap);
+    vec3 snow = mix(vec3(.250, .410, .610), vec3(.560, .730, .870), smoothstep(.25, .75, l)); snow = mix(snow, vec3(.860, .930, .970), smoothstep(.70, 1., l)); float sm = smoothstep(.15, .95, uMelt); drift *= 1. - smoothstep(0., .3, uMelt);
+    c = mix(mix(c, HEAP * (.65 + .5 * l), drift), mix(snow, HEAP * (.62 + .45 * l), .8 * smoothstep(.13, .02, vW.y)), sm);
+    if (uPass > .5) { float i = (1. - drift) * (1. - .90 * sm) + .30 * sm * step(.80, hash(floor(vW.xz * 60.))) * l * smoothstep(.06, .16, vW.y) + (1. - sm) * 0. * drift * clamp(.10 + .42 * smoothstep(.50, .95, l) + .30 * smoothstep(.86, 1., h) * l - .6 * under, 0., 1.); o = vec4(i, 0., 0., 1.); return; }
+    o = vec4(c, 1.);
+  }`;
+const FRAY = num('fray', 1.7), peelFS = /* glsl */`precision highp float; const float FRAY = ${(num('fray', 1.7)).toFixed(2)}; uniform float uPass, uMelt, uCut, uGate; in vec3 vN, vW; in vec4 vA; out vec4 o; ${NOISE} ${LIGHT}
+  void main() {
+    if (uGate > .5 && vA.x < uCut) discard;
+    ${SHADE} vec3 v = normalize(cameraPosition - vW), n = normalize(vN); bool in_ = dot(n, v) < 0.; if (in_) n = -n;
+    float gone = smoothstep(FRAY, FRAY + 1.15, vA.w); if (hash(floor(vec2(vA.x * 6.2, vA.y * 7.)) + 3.) < gone * 1.08 - .04) discard; float burn = smoothstep(.02, .55, gone);
+    float h = vA.y, f = vA.z, th = vA.x, l = lamb(n), edge = uGate > .5 ? smoothstep(.10, .02, h) * smoothstep(6.9, 5.6, vA.x - uCut) * smoothstep(.0, .4, uCut) : smoothstep(.10, .02, min(h, 1. - h));
+    if (in_) {   // the side that was against the flesh
+      vec3 c = mix(vec3(.420, .400, .560), vec3(.930, .840, .760), smoothstep(.15, .55, l)); c = mix(c, vec3(1., .970, .890), smoothstep(.55, .9, l)); c = mix(c, vec3(.850, .200, .190), .85 * edge);
+      if (uPass > .5) { o = vec4(.16 + .40 * l * (1. - edge) + .4 * edge + .4 * burn, 0., 0., 1.); return; } o = vec4(mix(c, vec3(1., .950, .820), burn), 1.); return;
+    }
+    float streak = soft(vec2(th * 9., f * 1.6)) * .55 + soft(vec2(th * 23., f * 3.1 + 5.)) * .45, big = soft(vec2(th * 1.7 + 3., f * 2.3)), blush = smoothstep(1.15, .25, f + .9 * (streak - .5));
+    float tuck = exp(-pow((vW.y - .93) / .19, 2.)) * smoothstep(-.35, .30, vW.x), t = (l - .30) / .70 + .42 * (streak - .5) + .15 * (big - .5) - .22 * tuck - .16 * smoothstep(.35, 1., h) * (1. - uGate) - (.20 + .22 * smoothstep(.1, .75, vW.x)) * smoothstep(.12, .03, vW.y);
+    vec3 c = mix(vec3(.330, .012, .055), vec3(.470, .010, .055), smoothstep(-.1, .22, t)); c = mix(c, vec3(.660, .012, .050), smoothstep(.18, .44, t)); c = mix(c, vec3(.865, .045, .055), smoothstep(.40, .66, t)); c = mix(c, vec3(1., .235, .150), smoothstep(.66, .98, t));
+    c = mix(c, vec3(1., .600, .260), .30 * blush * smoothstep(.4, .9, t));
+    float sp = pow(max(dot(reflect(-normalize(SUN), n), v), 0.), 14.), rim = pow(1. - max(dot(n, v), 0.), 2.4); float powder = smoothstep(.60, .95, n.y + .42 * (soft(vW.xz * 7. + 3.) - .5) + .30 * (soft(vW.xz * 31.) - .5)) * uGate;
+    c = mix(c, vec3(1., .760, .700), .34 * smoothstep(.55, .98, sp)); c = mix(c, vec3(.420, .470, .760), .62 * rim * smoothstep(-.6, .5, n.y)); c += vec3(.030, .055, .115) * smoothstep(.0, 1., n.y) * (1. - l); c = mix(c, c * vec3(.62, .60, .92), .55 * smoothstep(.50, .0, l)); c = mix(c, vec3(.640, .780, .920) * (.55 + .5 * l), .62 * powder); c = mix(c, vec3(1., .560, .400), .55 * edge * smoothstep(.1, .7, t));
+    if (uPass > .5) { float dots = smoothstep(.70, .82, soft(vec2(th * 34., f * 44.))); o = vec4((1. - drift) * clamp(.22 + .56 * clamp(t, 0., 1.) + .4 * sp + .25 * (streak - .5) + .35 * dots + .5 * burn, 0., 1.), 0., 0., 1.); return; }
+    c = mix(c, mix(vec3(1., .400, .230), vec3(1., .930, .780), smoothstep(.25, 1., burn)), smoothstep(0., .6, burn)); o = vec4(mix(c, HEAP * (.65 + .5 * l), drift), 1.);
+  }`;
+const stemFS = /* glsl */`precision highp float; uniform float uPass, uMelt, uCut, uGate; in vec3 vN, vW; in vec4 vA; out vec4 o; ${NOISE} ${LIGHT}
+  void main() { ${SHADE} float l = lamb(normalize(vN)); if (uPass > .5) { o = vec4(.25 + .5 * l, 0., 0., 1.); return; } o = vec4(mix(vec3(.200, .110, .090), vec3(.640, .420, .250), smoothstep(.2, .8, l)), 1.); }`;
+function solid(fs, order, body = 0, gate = 0) {
+  const g = new THREE.BufferGeometry(), own = { uSpin: { value: 0 }, uBody: { value: body }, uGate: { value: gate } }, m = new THREE.Mesh(g, new THREE.ShaderMaterial({ ...opts, uniforms: { ...U, ...own }, vertexShader: VS, fragmentShader: fs })); m.frustumCulled = false; m.renderOrder = order; scene.add(m);
+  return { g, own, mesh: m, fill(p, n, a, ix) { g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); g.setAttribute('nrm', new THREE.Float32BufferAttribute(n, 3)); g.setAttribute('at', new THREE.Float32BufferAttribute(a, 4)); if (ix) g.setIndex(ix); },
+    refill(p, n, a, count) { const A = g.attributes; A.position.array.set(p); A.nrm.array.set(n); A.at.array.set(a); A.position.needsUpdate = A.nrm.needsUpdate = A.at.needsUpdate = true; g.setDrawRange(0, count); } };
+}
+const ground = solid(groundFS, 0), flesh = solid(fleshFS, 1, 1), stem = solid(stemFS, 2, 2), skinOn = solid(peelFS, 3, 1, 1), peel = solid(peelFS, 3);
+ground.mesh.material.uniforms.uAir = U.uLift; ground.mesh.material.uniforms.uLift = { value: 0 };
+ground.fill([-4, 0, -4, 4, 0, -4, -4, 0, 4, 4, 0, 4], [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], Array(16).fill(1), [0, 2, 1, 1, 2, 3]);
+const grid = (nu, nv) => { const ix = []; for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) { const a = i * (nv + 1) + j, b = a + nv + 1; ix.push(a, b, a + 1, a + 1, b, b + 1); } return ix; };
+const TAU = Math.PI * 2, LAST = TAU * (Math.PI - .10 - START) / TURN;   // how far the knife can go
+const Y = V3(0, 1, 0), path = [], along = l => path[Math.round(clamp(l / .018, 0, path.length - 1))];
+let pip = 7; const dice = () => { pip = (pip * 16807) % 2147483647; return pip / 2147483647; };
+// ---------- what comes loose: letters first, then swallows (same build as the ones from the typewriter) ----------
+const birds = new THREE.Scene(), flat2 = pts => new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, y]) => new THREE.Vector2(x, y)))).rotateX(Math.PI / 2);
+const BG = { inner: flat2([[0, .13], [.20, .12], [.36, .08], [.36, -.09], [.18, -.15], [0, -.18]]), outer: flat2([[0, .08], [.18, .06], [.38, -.03], [.64, -.24], [.42, -.16], [.20, -.11], [0, -.09]]),
+  tail: flat2([[.03, -.16], [.05, -.30], [.11, -.56], [.02, -.35], [0, -.32], [-.02, -.35], [-.11, -.56], [-.05, -.30], [-.03, -.16]]),
+  body: new THREE.LatheGeometry([[0, -.24], [.022, -.18], [.045, -.08], [.07, .03], [.078, .10], [.066, .17], [.05, .22], [.046, .27], [.03, .31], [0, .335]].map(([r, y]) => new THREE.Vector2(r, y)), 14).rotateX(Math.PI / 2).scale(1, .82, 1) };
+// where the flock goes: up the right side, clear of the words (screen fractions, laid on the plane of the apple)
+function onScreen(x, y, z = 0) { const v = V3(x * 2 - 1, 1 - y * 2, .5).unproject(cam).sub(cam.position); return cam.position.clone().addScaledVector(v, (z - cam.position.z) / v.z); }
+const WAY = [[.44, .470], [.62, .455], [.93, .330], [.70, .020]], way = k => { const q = 1 - k, w = [q * q * q, 3 * q * q * k, 3 * q * k * k, k * k * k]; return [0, 1].map(d => WAY.reduce((s, p, i) => s + p[d] * w[i], 0)); };
+const MOTES = 420, FLOCK = 44, bits = [], flock = []; let owedBits = 0, owedBirds = 0, hatched = 0;
+// every letter is its own scrap of paper, off the grid, so it can really travel
+const motes = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  uniforms: { uAtlas: outMat.uniforms.uAtlas, uCell: outMat.uniforms.uCell, uRes: outMat.uniforms.uRes },
+  vertexShader: `in vec4 at, look; uniform vec2 uCell, uRes; out vec2 vF; out vec3 vL; void main() { vec2 c = position.xy; vF = (c * .5 + .5) * uCell; vL = vec3(at.zw, look.z); float a = look.y; vec2 q = c * uCell * look.x; q = mat2(cos(a), sin(a), -sin(a), cos(a)) * q; gl_Position = vec4(vec2(at.x, 1. - at.y) * 2. - 1. + q / uRes, 0., 1.); }`,
+  fragmentShader: `precision highp float; uniform sampler2D uAtlas; uniform vec2 uCell; in vec2 vF; in vec3 vL; out vec4 o;
+    float ink(vec2 p) { p = clamp(p, vec2(0.), uCell - 1.); return texelFetch(uAtlas, ivec2(floor(vL.z + .5) * uCell.x + p.x, p.y), 0).r; }
+    void main() { vec2 p = vF - .5, b = floor(p), f = p - b; float a = mix(mix(ink(b), ink(b + vec2(1., 0.)), f.x), mix(ink(b + vec2(0., 1.)), ink(b + 1.), f.x), f.y) * vL.y; o = vec4(mix(vec3(1., .430, .280), vec3(1., .930, .790), vL.x) * a, a); }` })); motes.frustumCulled = false; motes.renderOrder = -1; birds.add(motes);
+{ const g = motes.geometry, p = [], ix = []; for (let i = 0; i < MOTES; i++) { const b = i * 4; p.push(-1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0); ix.push(b, b + 1, b + 2, b + 2, b + 1, b + 3); bits.push({ k: 9 }); } g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); g.setIndex(ix); for (const n of ['at', 'look']) g.setAttribute(n, new THREE.BufferAttribute(new Float32Array(MOTES * 16), 4)); }
+for (let i = 0; i < FLOCK; i++) {
+  const m = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, toneMapped: false }), root = new THREE.Group(), pose = new THREE.Group(), wings = []; root.add(pose); pose.add(new THREE.Mesh(BG.body, m), new THREE.Mesh(BG.tail, m));
+  for (const side of [1, -1]) { const sh = new THREE.Group(), el = new THREE.Group(); sh.position.set(.03 * side, .01, .06); sh.scale.x = side; sh.add(new THREE.Mesh(BG.inner, m)); el.position.x = .36; el.add(new THREE.Mesh(BG.outer, m)); sh.add(el); pose.add(sh); wings.push({ sh, el, side }); }
+  root.visible = false; birds.add(root); flock.push({ root, pose, wings, m, k: 9 });
+}
+const EMBER = new THREE.Color(1, .50, .34), LIGHT_ = new THREE.Color(1, .985, .93);
+let TALL = 2.15;   // the birds live in screen widths, y down
+// one wind for everybody: neighbours rise and dip together, a moment apart
+const breeze = (x, y, t) => [.10 * Math.sin(x * 4.1 + y * 2.3 - t * 1.1) + .06 * Math.sin(y * 6.7 - t * 1.9 + 2), .13 * Math.sin(x * 3.3 - y * 2.9 + t * 1.3 + 1) + .07 * Math.sin(x * 7.9 + t * 2.1)];
+function hatch(k = .02) {
+  const b = flock.find(b => b.k > 1.25); if (!b) return; const i = hatched++, g = (i * .618034) % 1, h = (i * .754878) % 1;
+  const big = .62 + .75 * dice(), [x, y] = spot();
+  Object.assign(b, { k, age: 0, x: x + (g - .5) * .03, y: (y + (h - .5) * .015) * TALL, vx: .10 + .08 * dice(), vy: -.16 - .10 * dice(), ax: 0, ay: 0, ox: g - .5, oy: h - .5, out: .08 + .05 * dice(), big, pace: .80 + .40 * dice(), beat: dice() * 6, rate: 2.1 / Math.sqrt(big) * (.9 + .2 * dice()), glide: 0, beats: 2 + dice() * 1.5, z: (dice() - .5) * .8,
+    ph: dice() * TAU, sway: .55 + .35 * dice(), wide: .05 + .05 * dice(), roll: 0, wing: .3, tip: 0, q: null });
+}
+function fly(dt, speed) {
+  const quick = 1 + .05 * speed;
+  if (loose > FRAY + .35) { owedBirds += dt * (.5 + speed * 1.35); owedBits += dt * (9 + speed * 34); }
+  while (owedBirds > 1) { owedBirds--; hatch(); } while (owedBits > 1) { owedBits--; const m = bits.find(m => m.k > 1.12); if (m) Object.assign(m, { at: spot(), k: .06 * dice() * dice(), g: dice() + dice() - 1, h: dice() + dice() - 1, s: 1.20 + 1.30 * dice() * dice(), v: .70 + .30 * dice(), hue: .3 * (dice() - .5), pace: .75 + .60 * dice(), age: 0, w: dice() * 6, turn: dice() * 6, roll: (dice() - .5) * 2.0, c: 20 + Math.floor(dice() * 28) }); }
+  const A = motes.geometry.attributes, T = A.at.array, K = A.look.array;
+  bits.forEach((m, i) => {
+    let X = 0, Yy = 0, v = 0, hue = 0;
+    if (m.k < 1.12) {   // never slower than when it let go, and gone over the top edge rather than put out
+      m.k += dt / 3.6 * m.pace * quick * (.55 + .65 * ease(0, .45, m.k)); m.age += dt; const [x0, y0] = way(m.k), [z0, z1] = way(.03), from = 1 - ease(.02, .40, m.k), x = x0 + (m.at[0] - z0) * from, y = y0 + (m.at[1] - z1) * from, wide = .07 + .24 * m.k, [bx, by] = breeze(x, y * TALL, clock - m.w * .12);
+      X = x + (m.g + .16 * Math.sin(m.age * 1.1 + m.w)) * wide * ease(0, .5, m.age + .05) + bx * .22 * ease(0, .3, m.k); Yy = y + m.h * wide * .55 * ease(0, .5, m.age + .05) + by * .12 * ease(0, .3, m.k);
+      hue = clamp(m.k * 1.6 + m.hue); v = m.v * clamp(m.age * 5) * (1 - .55 * ease(.35, 1.05, m.k)) * (1 - ease(.56, .48, X) * ease(.43, .37, Yy)); }
+    for (let q = i * 16; q < i * 16 + 16; q += 4) { T[q] = X; T[q + 1] = Yy; T[q + 2] = hue; T[q + 3] = v; K[q] = v > .004 ? m.s : 0; K[q + 1] = .35 * Math.sin(m.turn) + m.roll * m.k; K[q + 2] = m.c || 20; }
+  }); A.at.needsUpdate = A.look.needsUpdate = true;
+  for (const b of flock) {
+    b.root.visible = b.k <= 1.25; if (!b.root.visible) continue; b.age += dt;
+    // a few wingbeats, then it lies on the air for a while
+    if (b.glide > 0) { b.glide -= dt; if (b.glide <= 0) { b.beats = 1.5 + dice() * 1.6; b.beat = Math.PI / 2; } }
+    else { b.beat += dt * b.rate * TAU * (.88 + .12 * Math.sin(b.age * 1.7 + b.ph)); b.beats -= dt * b.rate; if (b.beats <= 0 && Math.sin(b.beat) > .1 && Math.cos(b.beat) < 0) b.glide = .9 + dice() * 1.3; }
+    const flying = b.glide <= 0, up = flying ? Math.cos(b.beat) : 0, lift = Math.max(0, -up), v = Math.hypot(b.vx, b.vy) + 1e-4;
+    b.k += dt / 4.6 * b.pace * quick * (.55 + .75 * ease(0, .35, b.k)) * (flying ? .94 : 1.10);
+    const [tx, ty] = way(b.k + .10), wide = b.out + .22 * Math.min(1, b.k), gx = tx + b.ox * wide * 2, gy = (ty + b.oy * wide * .9) * TALL, pull = 1.25;
+    let ax = ((gx - b.x) * pull - b.vx) * 2.2, ay = ((gy - b.y) * pull - b.vy) * 2.2;
+    const [wx, wy] = breeze(b.x, b.y, clock), s = b.wide * 2.1 * Math.sin(b.age * b.sway + b.ph); ax += wx * .45 - b.vy / v * s; ay += wy * .45 + b.vx / v * s;
+    ay += flying ? .10 - .50 * lift : .07;
+    for (const o of flock) if (o !== b && o.k <= 1.25 && o.span) { if (Math.abs(o.z - b.z) > .5) continue; const dx = b.x - o.x, dy = b.y - o.y, d = Math.hypot(dx, dy) + 1e-4, need = (b.span + o.span) * .80; if (d < need) { const f = (1 - d / need) * .60 * ease(.2, 1.2, b.age) / d; ax += dx * f; ay += dy * f; } }
+    const words = ease(.47, .40, b.y / TALL), wall = .54 + (b.span || 0) * .5; if (b.x < wall) ax += (wall - b.x) * 14 * words; if (b.x > .95) ax -= (b.x - .95) * 14;
+    b.vx += ax * dt; b.vy += ay * dt; b.x += b.vx * dt; b.y += b.vy * dt; b.ax = lerp(b.ax, ax, 1 - Math.exp(-dt * 4)); b.ay = lerp(b.ay, ay, 1 - Math.exp(-dt * 4));
+    const size = (.070 + .115 * Math.sin(Math.min(1, b.k * 1.25) * 2.7)) * b.big * ease(0, .9, b.age); b.span = size * .95;
+    b.root.position.copy(onScreen(b.x, b.y / TALL, b.z)); b.root.scale.setScalar(Math.max(1e-4, size));
+    // it looks where it is going, leans into the turn, and shows its back or its belly as it comes round
+    const n = Math.hypot(b.vx, b.vy) + 1e-4; b.root.lookAt(b.root.position.clone().add(V3(b.vx / n, -b.vy / n * .85, .45 * Math.sin(b.age * .5 + b.ph)))); const want = b.root.quaternion.clone(); b.q = b.q ? b.q.slerp(want, 1 - Math.exp(-dt * 6)) : want; b.root.quaternion.copy(b.q);
+    const turn = (b.vx * b.ay - b.vy * b.ax) / (n * n + .01); b.roll = lerp(b.roll, .75 * b.vx / n + clamp(turn * .22, -.7, .7), 1 - Math.exp(-dt * 5));
+    b.wing = lerp(b.wing, flying ? .20 + .80 * Math.sin(b.beat) : .24 + .035 * Math.sin(b.age * 7 + b.ph), 1 - Math.exp(-dt * (flying ? 30 : 7))); b.tip = lerp(b.tip, flying ? up : -.10, 1 - Math.exp(-dt * (flying ? 14 : 6)));
+    for (const w of b.wings) { w.sh.rotation.z = b.wing * w.side; w.sh.rotation.y = .16 * Math.max(0, b.tip) * w.side; w.el.rotation.set(0, .50 * Math.max(0, b.tip), -.62 * b.tip); }
+    b.pose.rotation.set(-.10 * lift, 0, b.roll); b.pose.position.y = -.075 * (b.wing - .2);
+    b.m.color.copy(EMBER).lerp(LIGHT_, ease(0, .45, b.k));
+  }
+}
+const skinF = (s, h) => clamp(s < TAU ? lerp(.02, START + (s / TAU + 1) * TURN, h) : START + (s / TAU + h) * TURN, .02, Math.PI - .01);   // the first turn takes the crown with it
+const NV = 8, ROWS = 170, DONE = num('done', 34.5);   // past DONE only the foot is left
+{ const p = [], n = [], a = [], nu = 128, nv = 72; for (let i = 0; i <= nu; i++) for (let j = 0; j <= nv; j++) { const th = i / nu * TAU, f = .004 + j / nv * (Math.PI - .008), P = skin(f, th, .955), N = skinN(f, th); p.push(P.x, P.y * 1 + HANG * .045 * 0, P.z); n.push(N.x, N.y, N.z); a.push(f, th, 0, 0); } flesh.fill(p, n, a, grid(nu, nv)); }
+{ const p = [], n = [], a = [], nu = 14, nv = 10; for (let i = 0; i <= nu; i++) { const t = i / nu, c = V3(.075 * t * t, HANG + .335 + .25 * t, -.02 * t), r = .017 + .012 * Math.pow(t, 5) + .008 * Math.pow(1 - t, 4); for (let j = 0; j <= nv; j++) { const q = j / nv * TAU, N = V3(Math.cos(q), -.2 * t, Math.sin(q)); p.push(c.x + N.x * r, c.y, c.z + N.z * r); n.push(N.x, N.y, N.z); a.push(t, 0, 0, 0); } } stem.fill(p, n, a, grid(nu, nv)); }
+{ const p = [], n = [], a = [], nu = Math.ceil(LAST / .06); for (let i = 0; i <= nu; i++) for (let j = 0; j <= NV; j++) { const s = i / nu * LAST, h = j / NV, f = skinF(s, h), P = skin(f, s), N = skinN(f, s); p.push(P.x, P.y, P.z); n.push(N.x, N.y, N.z); a.push(s, h, f, 0); } skinOn.fill(p, n, a, grid(nu, NV)); }
+{ const z = c => new Float32Array(ROWS * (NV + 1) * c); peel.fill(z(3), z(3), z(4), grid(ROWS - 1, NV)); }
+let loose = 0;   // how much strip is hanging in the air
+const TMP3 = V3(), STEP = .045; let pulling = 0, flare = 0, stroke = { t: 0, long: 2.6 }; const torn = [], spot = () => { const v = torn[Math.floor(dice() * torn.length)]; if (!v) return [.5, .5]; const w = v.clone().project(cam); return [(w.x + 1) / 2, (1 - w.y) / 2]; };   // where the strip is coming apart right now
+const smax = (a, b, k) => { const h = clamp(.5 + .5 * (a - b) / k); return lerp(b, a, h) + k * h * (1 - h); };
+// the apple sits still; the knife goes round it and the strip opens in loose rings, gathered up to one point over the stem
+function carve(run, dt = 0) {
+  const cut = Math.min(run, DONE), past = Math.max(0, run - DONE), low = ease(8, 30, run), face = num('face', 2.05); U.uCut.value = cut;
+  const turnTo = v => v.applyAxisAngle(Y, -face); for (const o of [flesh, stem, skinOn]) o.own.uSpin.value = -face;
+  const p = [], n = [], a = [], nv = NV; let rows = 0; loose = 0; torn.length = 0;
+  const put = (P, N, th, h, f, l = 0) => { p.push(P.x, P.y, P.z); n.push(N.x, N.y, N.z); a.push(th, h, f, l); };
+  const mid = Math.min(START + (cut / TAU + .5) * TURN, 2.75), A = turnTo(skin(mid, cut)), N0 = turnTo(skinN(mid, cut)), W0 = turnTo(skin(mid + .2 * TURN, cut).sub(skin(mid - .2 * TURN, cut))), wide0 = W0.length() / .4; W0.normalize();
+  if (run > .02 && run <= DONE) { for (let j = 0; j <= nv; j++) { const h = j / nv, f = skinF(cut, h); put(turnTo(skin(f, cut)), turnTo(skinN(f, cut)), cut, h, f, 0); } rows++; }
+  const sag = ease(0, 1, melt * 1.2 - .1), mound = { y: lerp(HANG, .02, sag), h: lerp(.605, .34, sag), r: lerp(.545, .62, sag) }, bulk = y => mound.r * Math.sqrt(Math.max(0, 1 - Math.pow((y - mound.y) / mound.h, 2)));
+  const k = pulling, r0 = Math.hypot(A.x, A.z), y0 = Math.max(.06, A.y), yH = 1.36 + .16 * k, far = num('arc', 2.9) + .7 * low, eaten = Math.max(0, run - DONE + 2.6) * .56, slack = far - .72 - FRAY - eaten, sway = [.05 * Math.sin(clock * .53), .05 * Math.sin(clock * .41 + 2)];
+  let th = cut + face + 1.1 * (1 - Math.exp(-past * .9)), before = null;   // the angle the strip has reached, walking back from the knife
+  for (let l = 0, i = 0; rows < ROWS; i++, l += STEP) {
+    const q = l / far, u = Math.min(1, q), over = Math.max(0, l - far), s = cut - l / .42;
+    const y = lerp(y0, yH, Math.pow(u, 1.45)) - .07 * (1 - k) * Math.sin(Math.PI * Math.min(1, u * 1.6)) * ease(.1, .5, y0) + .80 * over;
+    let R = lerp(lerp(r0, Math.max(r0, .30) + .15 + .10 * (1 - k) + flare, ease(0, .28, u)), .13 + .04 * (1 - k), ease(.34, 1, u)) + .05 * over; R = lerp(R, smax(R, bulk(y) + .05, .10), ease(.02, .16, u));
+    const lean = u * u, cx = (.13 + sway[0]) * lean + .10 * ease(.1, .5, u) * (1 - u) + .50 * over, cz = sway[1] * lean + .06 * u, dir = V3(Math.cos(th), 0, Math.sin(th)), at = V3(cx + dir.x * R, Math.max(.07, y), cz + dir.z * R);
+    th -= STEP * lerp(1, .45, ease(.75, 1.1, q)) / Math.max(.16, R); if (s < -.05 || l - slack > FRAY + 1.25) break;
+    const D = before ? at.clone().sub(before).normalize() : V3(dir.z, .1, -dir.x).normalize(); before = at;
+    const tilt = lerp(.10, .62, ease(.25, .95, u)) + .16 * Math.sin(l * 2.1 + clock * .5), N = dir.clone().multiplyScalar(Math.cos(tilt)).addScaledVector(Y, Math.sin(tilt)); N.addScaledVector(D, -N.dot(D)).normalize(); const W = D.clone().cross(N).normalize(); if (W.y > 0) W.negate();
+    const c = past > 0 ? 1 : ease(0, .22, l), nn = N0.clone().lerp(N, c).normalize(), ww = W0.clone().lerp(W, c).normalize(), wide = lerp(wide0, .455 * TURN * .92, ease(0, .5, l)) * clamp(s / 1.1 + .04) * lerp(1, clamp(l / .4 + .04), clamp(past * 2)), len = l - slack; loose = Math.max(loose, len);
+    if (len > FRAY + .15 && len < FRAY + .95) torn.push(at); if (i === 0) continue;
+    for (let j = 0; j <= nv; j++) { const h = j / nv, b = h - .5, P = at.clone().addScaledVector(ww, b * wide).addScaledVector(nn, -.40 * wide * b * b); put(P, nn.clone().addScaledVector(ww, .5 * b).normalize(), s, h, START + (Math.max(0, s) / TAU + h) * TURN, Math.max(0, len)); } rows++;
+  }
+  peel.refill(p, n, a, Math.max(0, rows - 1) * nv * 6);
+}
+const scenes = {}; for (const [k, m] of Object.entries({ cell: cellMat, sky: skyMat, out: outMat })) { scenes[k] = new THREE.Scene(); scenes[k].add(new THREE.Mesh(quadGeo, m)); }
+let cw, ch, cols, rows, fontPx, clock = 0, last = 0, acc = 1, step = 1 / 60, rts = [];
+function buildAtlas() {
+  const c = document.createElement('canvas'); c.width = cw * GLYPHS.length; c.height = ch;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#000'; g.fillRect(0, 0, c.width, ch); g.fillStyle = '#fff';
+  g.font = `700 ${fontPx}px ui-monospace, "Roboto Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace`;
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+  const shape = new Float32Array(GLYPHS.length * 8);
+  let top = 0;
+  [...GLYPHS].forEach((s, i) => {
+    g.save(); g.beginPath(); g.rect(i * cw, 0, cw, ch); g.clip(); g.fillText(s, (i + 0.5) * cw, ch * 0.78); g.restore();
+    const d = g.getImageData(i * cw, 0, cw, ch).data, z = [0, 0, 0, 0, 0, 0], n = [0, 0, 0, 0, 0, 0];
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+      const k = Math.min(2, Math.floor((ch - 1 - y) / ch * 3)) * 2 + (x >= cw / 2 ? 1 : 0);
+      z[k] += d[(y * cw + x) * 4] / 255; n[k]++;
+    }
+    for (let k = 0; k < 6; k++) { const v = z[k] / n[k]; top = Math.max(top, v); shape[i * 8 + (k < 3 ? k : k + 1)] = v; }
+  });
+  for (let i = 0; i < shape.length; i++) shape[i] /= top * 0.86;
+  const s = new THREE.DataTexture(shape, 2, GLYPHS.length, THREE.RGBAFormat, THREE.FloatType); s.needsUpdate = true;
+  const a = new THREE.CanvasTexture(c); a.minFilter = a.magFilter = THREE.NearestFilter; a.generateMipmaps = false;
+  cellMat.uniforms.uShape.value?.dispose(); outMat.uniforms.uAtlas.value?.dispose();
+  cellMat.uniforms.uShape.value = s; outMat.uniforms.uAtlas.value = a;
+}
+
+function resize() {
+  const W = innerWidth, H = innerHeight, DPR = __flip.dpr(), fine = DPR > 2.2 ? 1.5 : 1, u = Math.max(Math.min(W, H * .72) / num('cols', 116), 3.2);
+  cw = Math.round(u * DPR); ch = Math.round(u * 1.72 * DPR); fontPx = u * 1.72 * DPR * .98;
+  TALL = H / W; renderer.setPixelRatio(1); renderer.setSize(Math.round(W * DPR), Math.round(H * DPR), false); cols = Math.ceil(glc.width / cw); rows = Math.ceil(glc.height / ch);
+  { const el = num('el', 18) * Math.PI / 180, r = num('r', 7.6) * Math.max(1, .465 / (W / H) * .97); cam.position.set(0, .95 + Math.sin(el) * r, Math.cos(el) * r); cam.lookAt(0, .95, 0); cam.aspect = W / H; cam.updateProjectionMatrix(); cam.projectionMatrix.elements[8] += num('sx', .12); cam.projectionMatrix.elements[9] += num('sy', .30); cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert(); cam.updateMatrixWorld(); }
+  const flat = { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false }, mip = { samples: 4, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter };
+  for (const r of rts) r.dispose();
+  const rtScene = new THREE.WebGLRenderTarget(cols * 8 * fine, rows * 12 * fine, mip), rtInk = new THREE.WebGLRenderTarget(cols * 4, rows * 6, { samples: 4 }), rtBird = new THREE.WebGLRenderTarget(glc.width, glc.height, { ...mip, samples: fine > 1 ? 2 : 4 }), rtCells = new THREE.WebGLRenderTarget(cols, rows, flat), rtSky = new THREE.WebGLRenderTarget(glc.width, glc.height, flat), rtStar = new THREE.WebGLRenderTarget(glc.width, glc.height, flat);
+  rts = [rtScene, rtInk, rtBird, rtCells, rtSky, rtStar];
+  buildAtlas(); skyMat.uniforms.uRes.value.set(glc.width, glc.height);
+  const o = outMat.uniforms, c = cellMat.uniforms; o.uSky.value = rtSky.texture; o.uCells.value = rtCells.texture; o.uScene.value = c.uScene.value = rtScene.texture; c.uInk.value = rtInk.texture; o.uBird.value = rtBird.texture;
+  { const b = document.getElementById('copy').getBoundingClientRect(), x = 20, t = 22, m = 14; o.uCard.value.set((b.left + b.width / 2) * DPR, (H - (b.top - t + b.bottom + m) / 2) * DPR, (b.width / 2 + x) * DPR, (b.height + t + m) / 2 * DPR); o.uDpr.value = DPR; }
+  c.uGrid.value.set(cols, rows); o.uGrid.value.set(cols, rows); o.uCell.value.set(cw, ch); o.uRes.value.set(glc.width, glc.height); o.uPx.value = Math.max(1, Math.round(DPR * .5));
+  renderer.setRenderTarget(rtSky); renderer.render(scenes.sky, quadCam);
+  for (const r of [rtScene, rtInk, rtBird, rtCells]) { renderer.setRenderTarget(r); renderer.clear(); }
+  o.uBake.value = 1; o.uStar.value = null; renderer.setRenderTarget(rtStar); renderer.render(scenes.out, quadCam); o.uBake.value = 0; o.uStar.value = rtStar.texture; acc = 1;
+}
+function draw() {
+  const o = outMat.uniforms; o.uTime.value = clock; o.uSway.value = 1.1 + .9 * Math.sin(clock * .5) * Math.sin(clock * .23 + 1);
+  for (let i = 0; i < 2; i++) { U.uPass.value = i; renderer.setRenderTarget(rts[i]); renderer.clear(); renderer.render(scene, cam); }
+  renderer.setRenderTarget(rts[2]); renderer.clear(); renderer.render(birds, cam);
+  renderer.setRenderTarget(rts[3]); renderer.render(scenes.cell, quadCam); renderer.setRenderTarget(null); renderer.render(scenes.out, quadCam);
+}
+// ---------- laid over autumn: snow climbs the page, and the apple is already sitting in it ----------
+const LEAD = JOIN ? 4.6 : 0; let running = !JOIN;
+function arrive() {
+  if (!JOIN || clock > LEAD + 1) return; const o = outMat.uniforms, u = clamp((clock - .9) / 3.4); o.uFlurry.value = ease(0, 1.2, clock); o.uFall.value = -.25 + 2.0 * (.35 * u + .65 * u * u);
+  if (clock > LEAD) o.uJoin.value = 0;
+}
+function begin() { clock = 0; running = true; last = performance.now(); acc = 1; }
+// ---------- the knife: it goes round by itself ----------
+let run = num('from', 0), aim = run, rate = 0, melt = 0, last_ = 0;
+function live(dt) {
+  const clock_ = clock - LEAD; arrive(); if (clock_ < 0) { copy.classList.toggle('on', clock > LEAD - 1.4); copy.style.opacity = ease(LEAD - 1.4, LEAD - .2, clock); if (clock > 0) return; }
+  stroke.t += dt; if (stroke.t > stroke.long) stroke = { t: 0, long: 2.5 + .7 * dice() };
+  const u = stroke.t / stroke.long, haul = u < .66 ? Math.pow(Math.sin(Math.PI * u / .66), 2) : 0; pulling = lerp(pulling, clamp(ease(0, .60, u) * (1 - ease(.62, 1, u)) * ease(1.4, 3, clock_) + .05 * rate), 1 - Math.exp(-dt * 5));
+  flare = lerp(flare, clamp((rate - 2.4) * .035, 0, .22), 1 - Math.exp(-dt * 2.5));
+  const rush = ease(DONE - 4, DONE + .5, run);   // the last turn goes all at once
+  if (clock_ > 1.4) aim += dt * num('auto', 1) * lerp(.70 + 2.7 * haul, 4.4, rush) * ease(1.4, 3.2, clock_);
+  const was = run; aim = Math.min(aim, run + 7); run += Math.min((aim - run) * (1 - Math.exp(-dt * 6)), dt * 10); rate = dt ? (run - was) / dt : 0;
+  melt = Math.min(1, melt + dt * (.075 * ease(DONE - 13, DONE - 7, run) + .45 * rush)); U.uMelt.value = melt;
+  outMat.uniforms.uMore.value = lerp(.42, 1.1, ease(4, DONE + 14, run)); skinOn.mesh.visible = run < DONE;
+  if (run > DONE && loose <= 0) last_ = Math.min(1, last_ + dt / 2.2); U.uDark.value = outMat.uniforms.uDark.value = .84 * clamp((run - 2.5) / (DONE + 3)) + .16 * last_;
+  if (clock_ >= 0) copy.style.opacity = 1 - ease(.84, .98, U.uDark.value);
+  carve(run, dt); const hurry = 1 + 1.1 * rush, beat = hurry > 1.4 ? 2 : 1; for (let i = 0; i < beat; i++) fly(dt * hurry / beat, rate * (1 + .9 * rush));
+}
+// ---------- a finger pulls the page up: the heap runs out below and becomes the typewriter ----------
+const next = document.createElement('iframe'); next.id = 'next'; next.style.transition = 'none'; let note = null, leaking = false, over = false, dusk = 0;
+const more = document.createElement('div'); more.id = 'more'; more.textContent = '↑ 往上翻，雪要漏了'; document.body.append(next, more);
+// the typewriter page wakes only once it is dark, so its loading never stutters the birds
+function call() { if (!next.src) next.src = (__flip.pick('next') || __flip.page('note')) + '?join' + (Q.has('still') ? '&still' : ''); }
+function lip() { const v = [V3(0, .02, .62), V3(.62, .02, .1), V3(-.62, .02, .1)].map(v => v.project(cam)), px = v.map(p => (p.x + 1) / 2 * innerWidth); return [(px[1] + px[2]) / 2, (1 - v[0].y) / 2 * innerHeight - 6, (px[1] - px[2]) / 2 * .72]; }
+function hush() { const b = window.__bgm, at = (s, v, d) => setTimeout(() => b?.to(v, d), s * 1000); at(0, .30, 2.2); at(note.T.crash - .1, 0, .25); at(note.T.type - .3, .85, 6); }
+function leak() { note = next.contentWindow?.__note; if (leaking || dusk < 1.2 || !note?.ready) { note = null; return false; } leaking = true; more.classList.remove('on'); next.classList.add('on'); note.audio(); note.begin(...lip()); hush(); return true; }
+function drain(dt) {
+  if (U.uDark.value > .99) { dusk += dt; call(); } if (!leaking) { more.classList.toggle('on', dusk > 1.8 && __flip.rush() === 1 && !!next.contentWindow?.__note?.ready); return; }
+  const t = note.clock(); U.uDrain.value = note.spent(t); glc.style.transform = `translateY(${-note.climb(t) * innerHeight}px)`; if (t > note.T.land + .2) { over = true; glc.style.visibility = 'hidden'; }
+}
+function frame(now) {
+  if (over) return; requestAnimationFrame(frame); const real = Math.max(0, now - last) / 1000, dt = Math.min(.05, real); last = now; if (Q.has('still') || !running) return;
+  for (let k = __flip.rush(); k--;) { clock += dt; acc += dt; live(dt); drain(dt); } if (acc > step - .004) { draw(); acc = 0; }
+  if (clock > LEAD + 2 && !leaking) { const p = __flip.pace(real); if (p === 'half') step = 1 / 30; else if (p) resize(); }
+}
+__flip.ahead = leak;
+__flip.soon = () => true;
+addEventListener('resize', () => resize());
+window.__winter = { ready: false, begin, leak, U,  clock: () => clock, state: () => `run ${run.toFixed(1)} rate ${rate.toFixed(1)} loose ${loose.toFixed(2)} birds ${flock.filter(b => b.k <= 1.25).length} melt ${melt.toFixed(2)} dark ${U.uDark.value.toFixed(3)}`, pull(d) { aim += d; }, advance(s, blind) { while (s > 1e-6) { const d = Math.min(1 / 30, s); clock += d; live(d); drain(d); s -= d; } if (!blind) draw(); } };
+document.fonts.load('20px Elite').finally(() => { resize(); live(0); draw(); last = performance.now(); requestAnimationFrame(frame); window.__ready = window.__winter.ready = true; if (Q.has('still')) call(); else setTimeout(() => { window.__glb = fetch('typewriter.glb').then(r => r.arrayBuffer()).catch(() => null); }, 5000); });
+</script>
+</body>
+</html>

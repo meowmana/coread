@@ -121,11 +121,30 @@ Streamable HTTP端点：`http://你的服务器:3001/mcp`
 | `COREAD_MCP_PORT` | `3001` | MCP SSE/HTTP服务器端口 |
 | `COREAD_MCP_HOST` | `127.0.0.1` | MCP SSE/HTTP服务器监听地址 |
 | `COREAD_DB` | `./data/coread.db` | 数据库路径 |
+| `COREAD_PUBLIC_URL` | 空 | 你平时打开共读室的网址，只用来拼年度报告的链接 |
 | `COREAD_NOTIFY_CMD` | 空（关闭） | 批注与划线通知共用的命令，见下方「通知」 |
 | `COREAD_NOTIFY_FROM` | `human` | 触发通知的署名，`*` 表示所有人 |
 | `ROOM_OWNER_KEY` | 空 | 关门锁的开门钥匙，见下方「关门锁」 |
 | `ROOM_LOCK_PATH` | `./data/reading-room-lock.json` | 关门锁状态文件 |
 | `COREAD_PYTHON` | `python3` | 生成书架封面缩小图用的 Python（要装 Pillow），用不了就发原图 |
+
+## 年度报告（只在 year-report 分支）
+
+把这一年一起读书的数字做成六页会动的画面，手机竖着看，记得开声音。默认版本里没有它，想要的人自己换过来：
+
+```bash
+git fetch origin
+git switch year-report
+npm install
+npm start
+```
+
+重启后让 AI 重新连一次 MCP，再跟 TA 说一句：**“我想看年度报告”**，或者直接发 `/report`。TA 忙完会把网址发给你，忙的时候别偷看 TA 的屏幕。
+
+- 数字全部在你自己的机器上算，不往外传。页面用到的字体、音乐、模型都在仓库的 `year/` 里
+- 网址末尾带一串编号，谁拿到都能看，别随手贴出去
+- 设了 `COREAD_PUBLIC_URL`（你平时打开共读室的网址）的话，AI 能直接给出完整链接
+- 想换回来：`git switch main`，书和批注不受影响
 
 ## 关门锁（AI防沉迷）
 
@@ -337,6 +356,10 @@ Environment variables:
 | `ROOM_OWNER_KEY` | empty | Key for the reading-room lock; see below |
 | `ROOM_LOCK_PATH` | `./data/reading-room-lock.json` | Lock state file |
 | `COREAD_PYTHON` | `python3` | Python used for shelf thumbnails (needs Pillow); falls back to the original image |
+
+### Annual report (year-report branch only)
+
+Six animated pages about the year you read together, made for a phone held upright with the sound on. The default branch does not include it: run `git fetch origin && git switch year-report && npm install && npm start`, have your AI reconnect to MCP, then tell it "I want to see my annual report" or send `/report`. It will send you a link when it is done; no peeking at its screen meanwhile. All numbers are computed on your machine. Anyone holding the link can open it. Set `COREAD_PUBLIC_URL` to the address you open coread with and the AI can send a complete link. `git switch main` takes you back; books and comments are untouched.
 
 ### Backups
 

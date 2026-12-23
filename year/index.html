@@ -1,0 +1,1077 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>年度报告</title>
+<style>
+  :root { --bg: #000; --hint: rgba(236, 228, 212, .62); }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; touch-action: none; }
+  canvas { display: block; }
+  #next { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: none; }
+  #next.on { pointer-events: auto; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 33%;
+    text-align: center; text-indent: .3em; color: var(--hint); font: 14px/1.4 "Songti SC", "Noto Serif SC", serif;
+    letter-spacing: .3em; pointer-events: none; transition: opacity 1.2s ease;
+  }
+  #hint.off { opacity: 0; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "./vendor/three.module.min.js",
+  "three/addons/": "./vendor/addons/"
+} }
+</script>
+<script src="bgm.js"></script>
+<script src="flip.js"></script>
+</head>
+<body>
+<div id="hint">轻点打字机</div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+const TEXT = `December 2026
+
+Note to the one who reads:
+
+This year you lived a few hundred other lives
+and came back to your own each time.
+You forgot most of the plots.
+You kept the lines you marked.
+
+Some books you finished.
+Some books finished something in you.
+Both count.
+
+The words are leaving the page now.
+Let them fly ahead of you into 2027;
+you'll catch up, one chapter at a time.`;
+const params = new URLSearchParams(location.search);
+const LINES = TEXT.split('\n');
+const AUTO = params.has('auto');
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+const sharp = () => Math.min(__flip.dpr(), 2.5);
+renderer.setPixelRatio(sharp());
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.toneMapping = THREE.AgXToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const BG = new THREE.Color(0x000000);
+scene.background = new THREE.Color(0x000000);
+scene.fog = new THREE.Fog(BG, 1.6, 4.5);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = +(new URLSearchParams(location.search).get('env') ?? 0.018);
+
+const camera = new THREE.PerspectiveCamera(32, innerWidth / innerHeight, 0.02, 20);
+
+// a dim matte tabletop that only shows where a lamp reaches, so the machine has a shadow; it melts into black at the rim
+const groundFade = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'), r = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  for (let i = 0; i <= 16; i++) { const t = i / 16, a = Math.exp(-((t * 2.2) ** 2)) * (1 - t ** 4); r.addColorStop(t, `rgb(${[a, a, a].map(v => Math.round(v * 255))})`); }
+  g.fillStyle = r; g.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+})();
+const groundG = +(new URLSearchParams(location.search).get('ground') ?? 0.12);
+const ground = new THREE.Mesh(new THREE.CircleGeometry(0.58, 64),
+  new THREE.MeshLambertMaterial({ color: new THREE.Color().setRGB(groundG, groundG, groundG * 1.04), alphaMap: groundFade, transparent: true }));
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.007; ground.renderOrder = -1;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const LIGHT_COL = new THREE.Color().setRGB(0.78, 0.86, 1.0);
+const key = new THREE.SpotLight(LIGHT_COL, 1.5, 0, 0.36, 0.9, 2);
+key.position.set(-0.55, 0.75, 0.35);
+key.target.position.set(0, 0.06, -0.02);
+key.visible = false;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.bias = -0.0004;
+key.shadow.normalBias = 0.002;
+key.shadow.camera.near = 0.3; key.shadow.camera.far = 3;
+scene.add(key, key.target);
+const rim = new THREE.SpotLight(LIGHT_COL, 1.0, 0, 0.5, 0.8, 2);
+rim.visible = false;
+rim.position.set(0.35, 0.45, -0.75);
+rim.target.position.set(0, 0.08, -0.04);
+scene.add(rim, rim.target);
+const kick = new THREE.SpotLight(LIGHT_COL, 0.3, 0, 0.6, 0.9, 2);
+kick.visible = false;
+kick.position.set(-0.8, 0.25, -0.4);
+kick.target.position.set(0, 0.06, 0);
+scene.add(kick, kick.target);
+// a soft lamp from the upper right of the frame, that stays on while the birds fly
+const topLamp = new THREE.SpotLight(new THREE.Color().setRGB(1.0, 0.98, 0.95), +(new URLSearchParams(location.search).get('top') ?? 2.6), 0, 0.2, 1, 2);
+topLamp.position.set(...(new URLSearchParams(location.search).get('tp') ?? '0.42,0.86,-0.10').split(',').map(Number));
+topLamp.target.position.set(0, 0.06, -0.03);
+topLamp.castShadow = true; topLamp.shadow.mapSize.set(2048, 2048); topLamp.shadow.bias = -0.0004; topLamp.shadow.normalBias = 0.002; topLamp.shadow.radius = 4;
+scene.add(topLamp, topLamp.target);
+const flockLight = new THREE.PointLight(new THREE.Color().setRGB(0.92, 0.95, 1.0), 0, 0, 2);
+const KEY_I = [0, 0, 0];
+let lampK = 0.45, lampTo = 0.45;
+function setLamps() { key.intensity = KEY_I[0] * lampK; rim.intensity = KEY_I[1] * lampK; kick.intensity = KEY_I[2] * lampK; }
+setLamps();
+flockLight.castShadow = true; flockLight.shadow.mapSize.set(512, 512); flockLight.shadow.bias = -0.002; flockLight.shadow.normalBias = 0.004; flockLight.shadow.radius = 5; flockLight.shadow.camera.near = 0.05; flockLight.shadow.camera.far = 3;
+scene.add(flockLight);
+
+const composer = new EffectComposer(renderer);
+composer.renderTarget1.samples = composer.renderTarget2.samples = 2;
+composer.addPass(new RenderPass(scene, camera));
+
+// the dark is a thin haze; every bird is a small lamp scattering into it (single-scatter airlight, inverse-square)
+const MAXB = 48, TW_C = new THREE.Vector3(0, 0.1, -0.03), LAMP_D0 = 0.3;
+const fogPass = new ShaderPass({
+  uniforms: {
+    tDiffuse: { value: null }, uInvProj: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() },
+    uCamPos: { value: new THREE.Vector3() }, uFar: { value: 6 }, uTime: { value: 0 }, uN: { value: 0 },
+    uB: { value: Array.from({ length: MAXB }, () => new THREE.Vector4()) }, uSoft: { value: new Array(MAXB).fill(0) },
+    uGain: { value: 0.0013 }, uReach: { value: 0.13 }, uCol: { value: new THREE.Vector3(0.62, 0.66, 0.72) },
+  },
+  defines: { MAXB },
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform mat4 uInvProj; uniform mat4 uCamWorld; uniform vec3 uCamPos;
+    uniform float uFar, uTime, uGain, uReach; uniform int uN; uniform vec4 uB[MAXB]; uniform float uSoft[MAXB]; uniform vec3 uCol;
+    varying vec2 vUv;
+    float h3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+    float vn(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
+                 mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z); }
+    void main() {
+      vec4 base = texture2D(tDiffuse, vUv);
+      vec4 v = uInvProj * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
+      vec3 rd = normalize(mat3(uCamWorld) * normalize(v.xyz / v.w));
+      float acc = 0.0;
+      for (int i = 0; i < MAXB; i++) {
+        if (i >= uN) break;
+        vec4 b = uB[i];
+        if (b.w <= 0.0) continue;
+        vec3 lp = b.xyz - uCamPos;
+        float tc = dot(lp, rd);
+        float h = length(lp - rd * tc); h = sqrt(h * h + 0.000016 + uSoft[i] * uSoft[i]);
+        // integral of 1/r^2 along the ray, from the eye out to the far haze
+        float air = (atan((uFar - tc) / h) - atan(-tc / h)) / h;
+        // light also thins out crossing the haze, so the patch stays small
+        air *= exp(-h / uReach);
+        vec3 cp = uCamPos + rd * tc;
+        float dens = 0.45 + 1.1 * vn(cp * 7.0 + vec3(0.0, uTime * 0.05, uTime * 0.03)) * vn(cp * 2.3 - uTime * 0.02);
+        acc += b.w * air * dens;
+      }
+      vec3 glow = uCol * uGain * acc;
+      glow = glow / (1.0 + glow * 3.0);
+      gl_FragColor = vec4(base.rgb + glow, base.a);
+    }`,
+});
+composer.addPass(fogPass);
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.45, 0.16, 2.6);
+bloom.setSize = () => UnrealBloomPass.prototype.setSize.call(bloom, innerWidth * 1.5, innerHeight * 1.5);   // the glow keeps its width at any sharpness
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------- paper ----------
+const PXM = 5120;               // canvas px per metre of paper
+const PW = 0.20, PH = 0.27;
+const CW = Math.round(PW * PXM), CH = Math.round(PH * PXM);
+const FONT_PX = 33, PITCH = 0.0037, LINE_H = 0.0069, TOP_M = 0.032;
+const PITCH_PX = PITCH * PXM, LINE_PX = LINE_H * PXM;
+const maxCols = Math.max(...LINES.map(l => l.length));
+const LEFT_PX = (CW - maxCols * PITCH_PX) / 2;
+const TILT = THREE.MathUtils.degToRad(18);
+const TYPE = new THREE.Vector3(0, 0.1386, -0.113);        // print point, overwritten by the model's paper_origin
+const UP = new THREE.Vector3(0, Math.cos(TILT), -Math.sin(TILT));
+const NRM = new THREE.Vector3(0, Math.sin(TILT), Math.cos(TILT));
+const BEND = 1.1;               // backward curl of the sheet as it rises
+
+const fontReady = new FontFace('Special Elite', 'url(fonts/special-elite.woff2)').load()
+  .then(f => { document.fonts.add(f); return true; }).catch(() => false);
+const FONT = `${FONT_PX}px "Special Elite", "Courier New", monospace`;
+
+function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+const baseCv = document.createElement('canvas'); baseCv.width = CW; baseCv.height = CH;
+(function paintBase() {
+  const c = baseCv.getContext('2d');
+  c.fillStyle = '#ece5d6'; c.fillRect(0, 0, CW, CH);
+  const r = rng(7);
+  for (let i = 0; i < 9000; i++) {
+    c.fillStyle = r() < .5 ? 'rgba(120,100,70,0.05)' : 'rgba(255,255,255,0.06)';
+    c.fillRect(r() * CW, r() * CH, 1 + r() * 2, 1 + r() * 2);
+  }
+  for (let i = 0; i < 260; i++) {
+    c.strokeStyle = 'rgba(110,95,70,0.05)'; c.lineWidth = 0.6;
+    const x = r() * CW, y = r() * CH, a = r() * 6.28, l = 6 + r() * 18;
+    c.beginPath(); c.moveTo(x, y); c.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); c.stroke();
+  }
+  const g = c.createRadialGradient(CW / 2, CH * .45, CW * .2, CW / 2, CH * .5, CW * .9);
+  g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(70,55,30,0.16)');
+  c.fillStyle = g; c.fillRect(0, 0, CW, CH);
+})();
+const inkCv = document.createElement('canvas'); inkCv.width = CW; inkCv.height = CH;
+const inkCtx = inkCv.getContext('2d');
+const paperCv = document.createElement('canvas'); paperCv.width = CW; paperCv.height = CH;
+const paperCtx = paperCv.getContext('2d');
+const paperTex = new THREE.CanvasTexture(paperCv);
+paperTex.colorSpace = THREE.SRGBColorSpace;
+paperTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+let paperDirty = true;
+function composePaper() {
+  paperCtx.drawImage(baseCv, 0, 0);
+  paperCtx.drawImage(inkCv, 0, 0);
+  paperTex.needsUpdate = true;
+  paperDirty = false;
+}
+
+// glyphs on the sheet
+const glyphs = [];   // {ch, line, col, x, y, rot, a, seed, gone}
+LINES.forEach((line, L) => {
+  [...line].forEach((ch, c) => {
+    if (ch === ' ') return;
+    const r = rng(L * 131 + c * 17 + 3);
+    glyphs.push({ ch, line: L, col: c, x: LEFT_PX + (c + 0.5) * PITCH_PX + (r() - .5) * 1.4,
+      y: TOP_M * PXM + L * LINE_PX + (r() - .5) * 1.6, rot: (r() - .5) * 0.035,
+      a: 0.78 + r() * 0.2, seed: L * 977 + c * 31 + 1, typed: false, gone: false, ghost: r() < 0.12 });
+  });
+});
+function inkGlyph(g) {
+  const c = inkCtx, r = rng(g.seed);
+  c.save();
+  c.translate(g.x, g.y); c.rotate(g.rot);
+  c.font = FONT; c.textAlign = 'center'; c.textBaseline = 'alphabetic';
+  c.fillStyle = '#16141a';
+  c.filter = 'blur(2.2px)'; c.globalAlpha = g.a * 0.42; c.fillText(g.ch, 0.4, 0.3);
+  c.filter = 'blur(0.85px)'; c.globalAlpha = g.a; c.fillText(g.ch, 0, 0);
+  if (g.ghost) { c.globalAlpha = 0.2; c.fillText(g.ch, 0.9, -0.6); }
+  c.filter = 'none';
+  c.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 7; i++) {
+    c.globalAlpha = 0.35 + r() * 0.5;
+    c.beginPath(); c.arc((r() - .5) * FONT_PX * .5, -r() * FONT_PX * .62, .5 + r() * 1.1, 0, 6.283); c.fill();
+  }
+  c.restore();
+}
+function redrawInk() {
+  inkCtx.clearRect(0, 0, CW, CH);
+  for (const g of glyphs) if (g.typed && !g.gone) inkGlyph(g);
+  paperDirty = true;
+}
+
+// sheet geometry: rebuilt whenever the sheet feeds; only the part above the print point exists
+const SEG_X = 12, SEG_Y = 48;
+const paperGeo = new THREE.PlaneGeometry(1, 1, SEG_X, SEG_Y);
+const paperMat = new THREE.MeshStandardMaterial({ map: paperTex, roughness: 0.86, metalness: 0, side: THREE.DoubleSide, emissive: 0xffffff, emissiveMap: paperTex, emissiveIntensity: 0.1 });
+const paper = new THREE.Mesh(paperGeo, paperMat);
+paper.castShadow = true; paper.receiveShadow = true;
+const paperRig = new THREE.Group();   // origin at print point, rides on the carriage
+paperRig.add(paper);
+let topY = TOP_M + 0.0012;            // height of the sheet's top edge above the print point (along the sheet)
+
+function sheetPoint(s, h, out) {       // s: across, h: height above print point along sheet; carriage-local
+  const back = BEND * Math.max(0, h) * Math.max(0, h);
+  return out.copy(TYPE).addScaledVector(UP, h).addScaledVector(NRM, -back).setX(s);
+}
+function sheetUp(h, out) {
+  const d = 2 * BEND * Math.max(0, h);
+  return out.copy(UP).addScaledVector(NRM, -d).normalize();
+}
+const _v = new THREE.Vector3();
+function rebuildPaper() {
+  const pos = paperGeo.attributes.position, uv = paperGeo.attributes.uv;
+  const vis = Math.min(PH, topY + 0.006);
+  for (let j = 0; j <= SEG_Y; j++) {
+    const t = (j / SEG_Y) * vis;           // distance below the top edge
+    const h = topY - t;
+    for (let i = 0; i <= SEG_X; i++) {
+      const s = (i / SEG_X - 0.5) * PW;
+      const k = j * (SEG_X + 1) + i;
+      sheetPoint(s, h, _v);
+      pos.setXYZ(k, _v.x, _v.y, _v.z);
+      uv.setXY(k, i / SEG_X, 1 - t / PH);
+    }
+  }
+  pos.needsUpdate = true; uv.needsUpdate = true;
+  paperGeo.computeVertexNormals();
+  paperGeo.computeBoundingSphere();
+}
+
+// ---------- glyph -> ascii dust -> swallows ----------
+const RAMP = '@#%&$*+=:.';
+const ATL_CELL = 64, ATL_N = 16;
+const atlasCv = document.createElement('canvas'); atlasCv.width = atlasCv.height = ATL_CELL * ATL_N;
+const atlasIndex = new Map();
+const shapePts = new Map();       // char -> points inside the inked letter, metres, relative to the glyph's baseline centre
+function buildAtlas() {
+  const c = atlasCv.getContext('2d', { willReadFrequently: true });
+  c.clearRect(0, 0, atlasCv.width, atlasCv.height);
+  c.font = FONT; c.textAlign = 'center'; c.textBaseline = 'alphabetic'; c.fillStyle = '#fff';
+  const chars = [...new Set([...glyphs.map(g => g.ch), ...RAMP])];
+  chars.forEach((ch, i) => {
+    atlasIndex.set(ch, i);
+    const ox = (i % ATL_N) * ATL_CELL, oy = Math.floor(i / ATL_N) * ATL_CELL;
+    const cx = ox + ATL_CELL / 2, cy = oy + ATL_CELL / 2 + FONT_PX * 0.33;
+    c.filter = 'blur(0.5px)'; c.globalAlpha = 1; c.fillText(ch, cx, cy);
+    const data = c.getImageData(ox, oy, ATL_CELL, ATL_CELL).data, pts = [];
+    for (let y = 0; y < ATL_CELL; y += 2) for (let x = 0; x < ATL_CELL; x += 2)
+      if (data[(y * ATL_CELL + x) * 4 + 3] > 140) pts.push([(x - ATL_CELL / 2) / PXM, (y - (ATL_CELL / 2 + FONT_PX * 0.33)) / PXM]);
+    shapePts.set(ch, pts);
+  });
+  c.filter = 'none'; c.globalAlpha = 1;
+}
+const atlasTex = new THREE.CanvasTexture(atlasCv);
+
+const K = 3;                      // ascii specks per letter
+const FRAG_SIZE = (ATL_CELL / PXM) * 0.8;
+const NF = glyphs.length * K;
+const fGeo = new THREE.InstancedBufferGeometry();
+fGeo.index = new THREE.PlaneGeometry(1, 1).index;
+fGeo.setAttribute('position', new THREE.PlaneGeometry(1, 1).attributes.position);
+const aPos = new THREE.InstancedBufferAttribute(new Float32Array(NF * 3), 3).setUsage(THREE.DynamicDrawUsage);
+const aUV = new THREE.InstancedBufferAttribute(new Float32Array(NF * 2), 2).setUsage(THREE.DynamicDrawUsage);
+const aState = new THREE.InstancedBufferAttribute(new Float32Array(NF * 4), 4).setUsage(THREE.DynamicDrawUsage);
+const aUp = new THREE.InstancedBufferAttribute(new Float32Array(NF * 3), 3).setUsage(THREE.DynamicDrawUsage);
+fGeo.setAttribute('aPos', aPos); fGeo.setAttribute('aUV', aUV); fGeo.setAttribute('aState', aState); fGeo.setAttribute('aUp', aUp);
+fGeo.instanceCount = NF;
+const fMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, fog: false, toneMapped: false,
+  uniforms: { uAtlas: { value: atlasTex }, uCell: { value: 1 / ATL_N } },
+  vertexShader: /* glsl */`
+    attribute vec3 aPos; attribute vec2 aUV; attribute vec4 aState; attribute vec3 aUp;
+    varying vec2 vUV; varying vec2 vLocal; varying float vGlow; varying float vAlpha;
+    uniform float uCell;
+    void main() {
+      vec2 c = position.xy;
+      vec3 camR = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+      vec3 camU = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+      float bb = smoothstep(0.0, 1.0, aState.x);
+      vec3 r = normalize(mix(vec3(1.0, 0.0, 0.0), camR, bb));
+      vec3 u = normalize(mix(aUp, camU, bb));
+      vec3 wp = aPos + (r * c.x + u * c.y) * aState.z;
+      gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+      vLocal = c * 2.0;
+      vUV = aUV + (c + 0.5) * uCell;
+      vGlow = aState.x; vAlpha = aState.y;
+    }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D uAtlas;
+    varying vec2 vUV; varying vec2 vLocal; varying float vGlow; varying float vAlpha;
+    void main() {
+      float g = texture2D(uAtlas, vUV).a;
+      vec3 ink = vec3(0.05, 0.045, 0.055);
+      vec3 ember = vec3(0.45, 0.68, 1.0) * 1.1;
+      vec3 white = vec3(0.86, 0.94, 1.0) * 1.5;
+      vec3 col = mix(mix(ink, ember, smoothstep(0.0, 0.55, vGlow)), white, smoothstep(0.5, 1.0, vGlow));
+      float halo = exp(-dot(vLocal, vLocal) * 5.0) * 0.1 * smoothstep(0.7, 1.0, vGlow);
+      float a = max(g, halo);
+      vec3 outc = mix(white * 0.35, col, g / max(a, 1e-3));
+      a *= vAlpha;
+      if (a < 0.004) discard;
+      gl_FragColor = vec4(outc, a);
+    }`,
+});
+const frags = new THREE.Mesh(fGeo, fMat);
+frags.frustumCulled = false;
+frags.renderOrder = 10;
+frags.visible = false;
+scene.add(frags);
+
+// swallows: same build as birds.html, scaled to the desk
+const birdMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 3.6, 4.1), side: THREE.DoubleSide, toneMapped: false, fog: false, transparent: true, opacity: 0.92, depthWrite: false });
+function flat(pts) {
+  const g = new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, y]) => new THREE.Vector2(x, y))));
+  g.rotateX(Math.PI / 2);
+  return g;
+}
+const BG_ = {
+  inner: flat([[0, 0.13], [0.20, 0.12], [0.36, 0.08], [0.36, -0.09], [0.18, -0.15], [0, -0.18]]),
+  outer: flat([[0, 0.08], [0.18, 0.06], [0.38, -0.03], [0.64, -0.24], [0.42, -0.16], [0.20, -0.11], [0, -0.09]]),
+  tail: flat([[0.03, -0.16], [0.05, -0.30], [0.11, -0.56], [0.02, -0.35], [0, -0.32], [-0.02, -0.35], [-0.11, -0.56], [-0.05, -0.30], [-0.03, -0.16]]),
+  body: new THREE.LatheGeometry([[0, -0.24], [0.022, -0.18], [0.045, -0.08], [0.07, 0.03], [0.078, 0.10], [0.066, 0.17], [0.05, 0.22], [0.046, 0.27], [0.03, 0.31], [0, 0.335]]
+    .map(([r, y]) => new THREE.Vector2(r, y)), 14).rotateX(Math.PI / 2).scale(1, 0.82, 1),
+};
+function makeBird() {
+  const root = new THREE.Group();
+  const pose = new THREE.Group(); root.add(pose);
+  pose.add(new THREE.Mesh(BG_.body, birdMat), new THREE.Mesh(BG_.tail, birdMat));
+  const wings = [];
+  for (const side of [1, -1]) {
+    const shoulder = new THREE.Group(); shoulder.position.set(0.03 * side, 0.01, 0.06); shoulder.scale.x = side;
+    shoulder.add(new THREE.Mesh(BG_.inner, birdMat));
+    const elbow = new THREE.Group(); elbow.position.x = 0.36;
+    elbow.add(new THREE.Mesh(BG_.outer, birdMat));
+    shoulder.add(elbow); pose.add(shoulder);
+    wings.push({ shoulder, elbow, side });
+  }
+  root.visible = false;
+  root.traverse(o => { if (o.isMesh) o.renderOrder = 11; });
+  scene.add(root);
+  return { root, pose, wings };
+}
+
+// a little four-point flash where each bird is born
+const SPK = 64;
+const spkGeo = new THREE.BufferGeometry();
+const spkPos = new THREE.BufferAttribute(new Float32Array(SPK * 3), 3).setUsage(THREE.DynamicDrawUsage);
+const spkA = new THREE.BufferAttribute(new Float32Array(SPK), 1).setUsage(THREE.DynamicDrawUsage);
+spkGeo.setAttribute('position', spkPos); spkGeo.setAttribute('aA', spkA);
+const spkMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, fog: false, toneMapped: false, blending: THREE.AdditiveBlending,
+  uniforms: { px: { value: 1 }, ref: { value: 0.5 } },
+  vertexShader: `attribute float aA; varying float vA; uniform float px; uniform float ref;
+    void main() { vA = aA; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = px * (6.0 + 24.0 * aA) * (ref / -mv.z); gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `varying float vA;
+    void main() {
+      vec2 p = abs(gl_PointCoord - 0.5) * 2.0;
+      float a = (exp(-dot(p, p) * 26.0) + exp(-p.x * 36.0) * pow(1.0 - p.y, 3.0) + exp(-p.y * 36.0) * pow(1.0 - p.x, 3.0)) * vA;
+      if (a < 0.003) discard;
+      gl_FragColor = vec4(vec3(0.8, 0.9, 1.0) * a * 0.45, a);
+    }`,
+});
+const sparks = new THREE.Points(spkGeo, spkMat);
+sparks.frustumCulled = false; sparks.renderOrder = 12;
+scene.add(sparks);
+const spkList = [];   // {pos, t0}
+let spkNext = 0;
+function spark(pos) { spkList[spkNext] = { pos: pos.clone(), t0: clock }; spkNext = (spkNext + 1) % SPK; }
+
+const P = glyphs.map((g, i) => ({ g, i, bird: i % 9 === 4, start: 0, released: false, swallow: null }));
+const F = [];
+for (const p of P) for (let k = 0; k < K; k++) F.push({ p, i: F.length, k, state: 0, s: 0, t: 0, life: 0, lift: 0,
+  pos: new THREE.Vector3(), prev: new THREE.Vector3(), vel: new THREE.Vector3(), drift: 0, rnd: Math.random(), air: 0,
+  ci: 0, flick: 0, glow: 0, alpha: 0, size: FRAG_SIZE, dx: 0, dy: 0 });
+const swallows = [];
+
+function setupParticles() {
+  buildAtlas(); atlasTex.needsUpdate = true;
+  spkMat.uniforms.px.value = renderer.getPixelRatio() * innerHeight / 860;
+  for (const p of P) if (p.bird) { p.swallow = makeBird(); swallows.push(p.swallow); }
+}
+function setChar(f, ch) {
+  const k = atlasIndex.get(ch), cell = 1 / ATL_N;
+  aUV.setXY(f.i, (k % ATL_N) * cell, 1 - (Math.floor(k / ATL_N) + 1) * cell);
+}
+
+// ---------- audio (synthesised) ----------
+let ac = null, master = null, wet = null, noiseBuf = null;
+function audioInit() {
+  if (ac) { ac.resume(); return; }
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  master = ac.createGain(); master.gain.value = 0.9;
+  const comp = ac.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 3;
+  master.connect(comp).connect(ac.destination);
+  noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const conv = ac.createConvolver();
+  const ir = ac.createBuffer(2, ac.sampleRate * 0.5, ac.sampleRate);
+  for (let ch = 0; ch < 2; ch++) { const x = ir.getChannelData(ch); for (let i = 0; i < x.length; i++) x[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / x.length, 3); }
+  conv.buffer = ir; wet = ac.createGain(); wet.gain.value = 0.16; conv.connect(wet).connect(master);
+  master._conv = conv;
+}
+function out(node, send = 0.5) { node.connect(master); if (send) { const s = ac.createGain(); s.gain.value = send; node.connect(s).connect(master._conv); } }
+function env(g, t, peak, atk, dec) { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + atk); g.gain.exponentialRampToValueAtTime(0.0001, t + atk + dec); }
+function noise(t, type, f, q, peak, dec, atk = 0.0008) {
+  const s = ac.createBufferSource(); s.buffer = noiseBuf; s.playbackRate.value = 0.8 + Math.random() * 0.4;
+  const fl = ac.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+  const g = ac.createGain(); env(g, t, peak, atk, dec);
+  s.connect(fl).connect(g); out(g);
+  s.start(t, Math.random() * 0.5); s.stop(t + atk + dec + 0.05);
+}
+function tone(t, f0, f1, type, peak, dec, atk = 0.001) {
+  const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, t); if (f1) o.frequency.exponentialRampToValueAtTime(f1, t + dec);
+  const g = ac.createGain(); env(g, t, peak, atk, dec); o.connect(g); out(g, 0.3); o.start(t); o.stop(t + atk + dec + 0.05);
+}
+const sfx = {
+  key(v = 1) {
+    if (!ac) return; const t = ac.currentTime + 0.005, j = Math.random();
+    noise(t, 'bandpass', 1400 + j * 500, 2.2, 0.32 * v, 0.03);            // key lever
+    tone(t, 150, 95, 'sine', 0.22 * v, 0.03);
+    const s = t + 0.022 + j * 0.008;                                       // slug hits the platen
+    noise(s, 'highpass', 2600, 0.7, 0.9 * v, 0.016);
+    noise(s, 'bandpass', 3400 + j * 900, 3, 0.35 * v, 0.045);
+    tone(s, 230, 160, 'sine', 0.28 * v, 0.022);
+    tone(s, 3150 + j * 200, 0, 'triangle', 0.025 * v, 0.07);
+    noise(s + 0.012, 'highpass', 4200, 1, 0.12, 0.006);                    // escapement tick
+    noise(t + 0.085 + j * 0.02, 'bandpass', 2300, 4, 0.12 * v, 0.014);     // key springs back
+  },
+  space() {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    noise(t, 'bandpass', 900, 1.5, 0.3, 0.035); tone(t, 120, 70, 'sine', 0.3, 0.04);
+    noise(t + 0.012, 'highpass', 4200, 1, 0.14, 0.006);
+    noise(t + 0.09, 'bandpass', 1900, 3, 0.1, 0.014);
+  },
+  ding() {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    [[2637, 0.22, 1.6], [2637 * 2.76, 0.07, 0.7], [2637 * 5.4, 0.035, 0.35], [2637 * 1.003, 0.1, 1.2]].forEach(([f, a, d]) => tone(t, f, 0, 'sine', a, d, 0.0015));
+    noise(t, 'highpass', 5000, 1, 0.1, 0.01);
+  },
+  ret(dur) {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    noise(t, 'bandpass', 700, 1.2, 0.09, 0.012); tone(t, 180, 120, 'sine', 0.12, 0.03);    // lever grab
+    noise(t + 0.03, 'bandpass', 2600, 4, 0.18, 0.01); noise(t + 0.075, 'bandpass', 2600, 4, 0.18, 0.01); // line-space ratchet
+    const n = 16;
+    for (let i = 0; i < n; i++) { const k = i / n; noise(t + 0.1 + dur * (1 - Math.pow(1 - k, 1.6)), 'bandpass', 3000 + Math.random() * 1500, 5, 0.05 + 0.04 * Math.random(), 0.008); }
+    const s = ac.createBufferSource(); s.buffer = noiseBuf;
+    const fl = ac.createBiquadFilter(); fl.type = 'bandpass'; fl.frequency.setValueAtTime(600, t); fl.frequency.linearRampToValueAtTime(1300, t + dur); fl.Q.value = 0.9;
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.11, t + 0.08); g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.08);
+    s.connect(fl).connect(g); out(g, 0.2); s.start(t); s.stop(t + dur + 0.1);
+    const e = t + 0.1 + dur;                                                         // carriage hits the stop
+    noise(e, 'highpass', 1800, 0.8, 0.6, 0.02); tone(e, 140, 80, 'sine', 0.45, 0.05); tone(e, 2400, 0, 'triangle', 0.03, 0.09);
+  },
+  feed(dur, clicks) {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    for (let i = 0; i < clicks; i++) noise(t + dur * i / clicks + Math.random() * 0.01, 'bandpass', 2700 + Math.random() * 700, 5, 0.16, 0.009);
+    const s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+    const fl = ac.createBiquadFilter(); fl.type = 'bandpass'; fl.frequency.value = 3200; fl.Q.value = 0.6;
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.06, t + 0.1); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(fl).connect(g); out(g, 0.2); s.start(t); s.stop(t + dur + 0.05);
+  },
+  flutter() {
+    if (!ac) return; const t = ac.currentTime + 0.005;
+    const s = ac.createBufferSource(); s.buffer = noiseBuf;
+    const fl = ac.createBiquadFilter(); fl.type = 'bandpass'; fl.frequency.value = 1200 + Math.random() * 1600; fl.Q.value = 0.8;
+    const g = ac.createGain(); g.gain.value = 0;
+    const lfo = ac.createOscillator(); lfo.frequency.value = 14 + Math.random() * 8;
+    const lg = ac.createGain(); lg.gain.value = 0.02; lfo.connect(lg).connect(g.gain);
+    const g2 = ac.createGain(); g2.gain.setValueAtTime(0.0001, t); g2.gain.exponentialRampToValueAtTime(1, t + 0.05); g2.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+    s.connect(fl).connect(g).connect(g2); out(g2, 0.6); lfo.start(t); s.start(t, Math.random() * 0.4); s.stop(t + 0.6); lfo.stop(t + 0.6);
+    tone(t + 0.02, 1568 * (1 + Math.floor(Math.random() * 4) * 0.25), 0, 'sine', 0.012, 0.9, 0.02);
+  },
+};
+
+// ---------- typewriter model ----------
+const loader = new GLTFLoader();
+let model, carriage, platen, spacebar;
+const keyMap = new Map();
+const keyRest = new Map();
+const keyAnim = new Map();   // obj -> {t0, depth}
+
+const BODY = { ink: [0.035, 0.04, 0.06], dusk: [0.22, 0.26, 0.36] };
+const bodyKey = new URLSearchParams(location.search).get('body') || 'ink';
+async function loadModel() {
+  const gltf = await loader.loadAsync('./typewriter.glb');
+  model = gltf.scene;
+  model.traverse(o => {
+    if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; if (o.material.name === 'Rubber') o.material.roughness = Math.max(o.material.roughness, 0.75); if (o.material.name === 'Chrome') o.material.roughness = Math.max(o.material.roughness, 0.55);
+      // the Blender lights were big soft panels; three's point-like spots need rougher coats or the highlights blow out
+      if (o.material.clearcoat) o.material.clearcoatRoughness = Math.max(o.material.clearcoatRoughness, 0.35);
+      if (o.material.name === 'KeyTop') o.material.roughness = Math.max(o.material.roughness, 0.28);
+      if (o.material.name === 'Lacquer') { if (BODY[bodyKey]) o.material.color.setRGB(...BODY[bodyKey], THREE.SRGBColorSpace); o.material.clearcoat = 0; o.material.roughness = 0.78; o.material.metalness = 0; } }
+  });
+  carriage = model.getObjectByName('carriage');
+  platen = model.getObjectByName('platen');
+  spacebar = model.getObjectByName('spacebar');
+  const labels = [];
+  model.traverse(o => { if (/^key_/.test(o.name) && o.parent && !/^key_/.test(o.parent.name)) labels.push(o); });
+  const names = { comma: ',', period: '.', slash: '/', semicolon: ';' };
+  const legends = labels.map(o => { const n = o.name.slice(4); return names[n] || n; });
+  labels.forEach((o, i) => { keyMap.set(legends[i], o); keyRest.set(o, o.position.y); });
+  const po = model.getObjectByName('paper_origin');
+  if (po) TYPE.copy(po.position);
+  keyRest.set(spacebar, spacebar.position.y);
+  scene.add(model);
+  carriage.add(paperRig);
+}
+
+function keyFor(ch) {
+  if (ch === ' ') return spacebar;
+  const u = ch.toUpperCase();
+  if (keyMap.has(u)) return keyMap.get(u);
+  const alias = { ':': ';', "'": '8', '—': '0', '-': '0', '?': '/', '!': '1' };
+  if (alias[ch]) return keyMap.get(alias[ch]);
+  const all = [...keyMap.values()]; return all[(ch.charCodeAt(0) * 7) % all.length];
+}
+function press(obj, depth = 0.0042) { keyAnim.set(obj, { t0: clock, depth }); }
+function updateKeys() {
+  for (const [obj, a] of keyAnim) {
+    const e = clock - a.t0;
+    let d;
+    if (e < 0.035) d = e / 0.035;
+    else if (e < 0.06) d = 1;
+    else if (e < 0.2) { const k = (e - 0.06) / 0.14; d = Math.cos(k * Math.PI * 1.5) * Math.exp(-k * 3.2); d = Math.max(d, -0.12); }
+    else { d = 0; keyAnim.delete(obj); }
+    obj.position.y = keyRest.get(obj) - d * a.depth;
+  }
+}
+
+// ---------- camera ----------
+const LOW = 0.35;
+const ZOOM = +(new URLSearchParams(location.search).get('zoom') ?? 1.5), BIRD = +(new URLSearchParams(location.search).get('bird') ?? 1.35);
+const camState = { target: new THREE.Vector3(0, 0.07, 0), az: 0.66, el: 0.56, fitH: 0.2, fitW: 0.2 };
+const camFrom = {}, camTo = {};
+let camT0 = 0, camDur = 0;
+const VIEWS = {
+  fixed: { target: [0.0, 0.10, -0.03], az: -0.70, el: 0.62, fitH: 0.75 / ZOOM, fitW: 0.75 / ZOOM },
+};
+function camGo(view, dur) {
+  const v = VIEWS[view];
+  camFrom.target = camState.target.clone(); camFrom.az = camState.az; camFrom.el = camState.el; camFrom.fitH = camState.fitH; camFrom.fitW = camState.fitW;
+  camTo.target = new THREE.Vector3(...v.target); camTo.az = v.az; camTo.el = v.el; camTo.fitH = v.fitH; camTo.fitW = v.fitW;
+  camT0 = clock; camDur = dur;
+}
+// once the lights are up the view climbs after them and the machine slides out below
+const RISE = 1.05, RISE_T = 5.6, _aim = new THREE.Vector3();
+let riseT0 = Infinity, climbed = 0;
+const ease = k => k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+function updateCamera() {
+  if (camDur > 0) {
+    const k = ease(Math.min(1, (clock - camT0) / camDur));
+    camState.target.lerpVectors(camFrom.target, camTo.target, k);
+    for (const f of ['az', 'el', 'fitH', 'fitW']) camState[f] = camFrom[f] + (camTo[f] - camFrom[f]) * k;
+    if (k >= 1) camDur = 0;
+  }
+  const az = camState.az, el = camState.el;
+  const tf = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const up = phase === 'loading' ? 0 : THREE.MathUtils.smootherstep(clock, riseT0, riseT0 + RISE_T);
+  const dist = Math.max(camState.fitH / tf, camState.fitW / (tf * camera.aspect)) * (1 + 0.12 * up);
+  climbed = RISE * up - (TW_C.y - 0.1); TW_C.y = 0.1 + RISE * up;
+  camera.position.set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).multiplyScalar(dist).add(_aim.copy(camState.target).setY(camState.target.y + RISE * up));
+  camera.lookAt(_aim);
+  // the machine sits low in the frame; everything above it is sky for the birds
+  const W = innerWidth, H = innerHeight;
+  if (camera.view === null || camera.view.offsetY !== -H * LOW || camera.view.fullWidth !== W || camera.view.fullHeight !== H) camera.setViewOffset(W, H, 0, -H * LOW, W, H);
+  scene.fog.near = dist - 0.4; scene.fog.far = dist + 2.2;
+  spkMat.uniforms.ref.value = dist * 0.31;
+}
+
+// ---------- sequence ----------
+let clock = 0, speed = 1, phase = 'loading';
+const waiters = [];
+function wait(sec) { return new Promise(res => waiters.push({ at: clock + sec, res })); }
+// several keystrokes may land in one frame once the pace outruns the frame rate
+let tc = 0;
+function step(sec) { tc += sec; return clock >= tc ? Promise.resolve() : new Promise(res => waiters.push({ at: tc, res })); }
+function tickWaiters() { for (let i = waiters.length - 1; i >= 0; i--) if (clock >= waiters[i].at) { waiters[i].res(); waiters.splice(i, 1); } }
+
+let carriageX = 0, carriageFrom = 0, carriageTo = 0, carT0 = 0, carDur = 0;
+function cellS(col) { return (LEFT_PX + (col + 0.5) * PITCH_PX) / PXM - PW / 2; }
+function carriageGo(col, dur) { carriageFrom = carriageX; carriageTo = -cellS(col); carT0 = clock; carDur = dur; if (dur === 0) carriageX = carriageTo; }
+let topFrom = 0, topTo = 0, topT0 = 0, topDur = 0;
+function feedTo(y, dur) { topFrom = topY; topTo = y; topT0 = clock; topDur = dur; }
+function updateMech(dt) {
+  if (carDur > 0) {
+    const k = Math.min(1, (clock - carT0) / carDur);
+    const e = carDur < 0.1 ? 1 - Math.pow(1 - k, 2) : 1 - Math.pow(1 - k, 2.2);
+    carriageX = carriageFrom + (carriageTo - carriageFrom) * e;
+    if (k >= 1) carDur = 0;
+  }
+  if (carriage) carriage.position.x = carriageX;
+  if (topDur > 0) {
+    const k = Math.min(1, (clock - topT0) / topDur);
+    const prev = topY;
+    topY = topFrom + (topTo - topFrom) * ease(k);
+    if (platen) platen.rotateOnWorldAxis(new THREE.Vector3(1, 0, 0), -(topY - prev) / 0.019);
+    rebuildPaper();
+    if (k >= 1) topDur = 0;
+  }
+}
+
+const TYPE_SECONDS = 7;
+const TOTAL_CH = LINES.reduce((n, l) => n + l.length, 0);
+// even pace, scaled so the whole sheet takes TYPE_SECONDS
+const paceAt = () => 1;
+let PACE_SCALE = 1;
+(function calibrate() {
+  let raw = 0, n = 0;
+  LINES.forEach((line, L) => {
+    if (L > 0) raw += 0.32 * paceAt(n / TOTAL_CH) + 0.05;
+    for (const ch of line) { raw += 0.105 * paceAt(n / TOTAL_CH) + (/[,.;]/.test(ch) ? 0.1 * paceAt(n / TOTAL_CH) : 0); n++; }
+  });
+  PACE_SCALE = TYPE_SECONDS / raw;
+})();
+let lastKeySound = -1, keyGap = 0.08;
+async function typeAll() {
+  phase = 'typing';
+  let n = 0; tc = clock;
+  for (let L = 0; L < LINES.length; L++) {
+    const line = LINES[L];
+    if (L > 0) {
+      const f = paceAt(n / TOTAL_CH) * PACE_SCALE;
+      const dur = 0.32 * f + 0.05 * PACE_SCALE;
+      const back = carriageX - (-cellS(0));
+      if (Math.abs(back) > 0.001) { sfx.ret(Math.max(0.08, dur * 0.7)); carriageGo(0, dur * 0.85); }
+      else sfx.feed(0.1, 2);
+      feedTo(TOP_M + 0.0012 + L * LINE_H, dur * 0.6);
+      await step(dur);
+    }
+    for (let c = 0; c < line.length; c++) {
+      const ch = line[c];
+      const f = paceAt(n / TOTAL_CH) * PACE_SCALE;
+      // keys and clicks keep a human rhythm; the ink just runs ahead of them
+      if (clock - lastKeySound > keyGap) {
+        lastKeySound = clock; keyGap = 0.07 + Math.random() * 0.06;
+        const obj = keyFor(ch);
+        if (obj) press(obj, ch === ' ' ? 0.003 : 0.0042);
+        if (ch === ' ') sfx.space(); else sfx.key(0.8 + Math.random() * 0.3);
+      }
+      if (ch !== ' ') {
+        const g = glyphs.find(g => g.line === L && g.col === c);
+        g.typed = true; inkGlyph(g); paperDirty = true;
+      }
+      carriageGo(c + 1, Math.min(0.05, 0.4 * f));
+      if (c === line.length - 6 && line.length > 34) sfx.ding();
+      let gap = 0.105 * f * (0.75 + Math.random() * 0.5);
+      if (/[,.;]/.test(ch)) gap += 0.1 * f;
+      n++;
+      await step(gap);
+    }
+  }
+  // last line done: ding, carriage home, the sheet rolls up and stops
+  phase = 'eject';
+  sfx.ding();
+  await wait(0.15);
+  sfx.ret(0.3); carriageFrom = carriageX; carriageTo = 0; carT0 = clock; carDur = 0.4;
+  await wait(0.35);
+  const finalTop = TOP_M + LINES.length * LINE_H + 0.045;
+  sfx.feed(0.8, 14);
+  feedTo(finalTop, 0.8);
+  await wait(1.4);
+  release();
+}
+
+let releaseT0 = 0;
+async function release() {
+  phase = 'flight';
+  frags.visible = true;
+  lampTo = 0.03;
+  releaseT0 = clock; riseT0 = clock + 2.2;
+  for (const p of P) {
+    const row = p.g.line, col = p.g.col, len = LINES[row].length;
+    p.start = clock + row * 0.16 + (col / Math.max(1, len)) * 0.3 + Math.random() * 0.4;
+  }
+  wait(SCATTER_AT).then(scatter);
+  for (let k = 0; k < 7; k++) { await wait(0.5 + Math.random() * 0.6); sfx.flutter(); }
+}
+
+// ---------- one by one the birds tire and glide down shedding characters; each one's light reaches the ground and the next page's day soaks out of it ----------
+const SCATTER_AT = 6.3, DIVES = 3.3, SETTLE = 1.3;
+const next = document.createElement('iframe');
+next.id = 'next';
+let nextPage = null, scatterT0 = Infinity;
+function loadNext() {
+  next.src = (__flip.pick('next') || __flip.page('spring')) + '?join' + (params.has('still') ? '&still' : '');
+  document.body.append(next);
+}
+function scatter() {
+  scatterT0 = clock;
+  nextPage = next.contentWindow?.__spring?.ready ? next.contentWindow.__spring : null;
+  const flock = swallows.filter(sw => sw.life !== undefined);
+  for (const sw of flock) { _p.copy(sw.pos).project(camera); sw.sx = _p.x; sw.sy = _p.y; }
+  // the lowest ones tire first
+  flock.sort((a, b) => a.sy - b.sy);
+  const spots = nextPage ? nextPage.spots() : Array.from({ length: 10 }, (_, i) => ({ i, x: 0.1 + i * 0.09, y: 0.06 }));
+  let free = spots.slice();
+  flock.forEach((sw, n) => {
+    const x = sw.sx / 2 + 0.5;
+    if (!free.length) free = spots.slice();
+    free.sort((a, b) => Math.abs(a.x - x) - Math.abs(b.x - x));
+    const s = free.shift(), first = n < spots.length;
+    sw.spot = { i: first ? s.i : -1, x: s.x + (first ? 0 : (Math.random() - 0.5) * 0.2), y: s.y * (first ? 1 : 0.6 + Math.random() * 0.8) };
+    sw.diveAt = clock + DIVES * Math.pow(n / flock.length, 0.8) + Math.random() * 0.25;
+    sw.dive = null; sw.melt = 0; sw.shed = 0;
+  });
+  if (nextPage) { phase = 'next'; next.classList.add('on'); nextPage.begin(); }
+}
+const _p = new THREE.Vector3(), _q = new THREE.Vector3();
+function startDive(sw) {
+  _p.copy(sw.pos).project(camera);
+  if (_p.y > 1.08 || Math.abs(_p.x) > 1.08 || !sw.root.visible) {
+    // already out of sight: it comes back in over the top edge
+    sw.pos.set((Math.random() - 0.5) * 1.7, 1.1 + Math.random() * 0.12, _p.z).unproject(camera);
+    sw.vel.multiplyScalar(0.3); sw.root.visible = true; _p.y = 1.1;
+  }
+  sw.life = Math.min(sw.life, 5);
+  sw.dive = { t0: clock, T: 2.3 + 0.65 * (_p.y + 1) + Math.random() * 0.4, z: _p.z, p0: sw.pos.clone(), v0: sw.vel.clone(), sway: (Math.random() < 0.5 ? -1 : 1) * (0.02 + Math.random() * 0.03), landed: 0, px: _p.x, py: _p.y };
+}
+// a hermite arc from wherever it was heading to its spot on the ground
+function glideDown(sw, dt) {
+  const d = sw.dive, u = Math.min(1, (clock - d.t0) / d.T), u2 = u * u, u3 = u2 * u;
+  d.p0.y += climbed * 1.12;
+  _q.set(sw.spot.x * 2 - 1, sw.spot.y * 2 * innerWidth / innerHeight - 1, d.z).unproject(camera);
+  const far = _q.distanceTo(d.p0);
+  const h1 = u3 - 2 * u2 + u, h2 = 3 * u2 - 2 * u3, h3 = u3 - u2;
+  const old = _b.copy(sw.pos);
+  sw.pos.copy(d.p0).multiplyScalar(1 - h2).addScaledVector(_q, h2).addScaledVector(d.v0, h1 * d.T);
+  sw.pos.y -= h3 * far * 0.9;
+  sw.pos.addScaledVector(sw.right, Math.sin(u * 7.5) * Math.sin(u * Math.PI) * d.sway);
+  if (u < 1) sw.vel.lerp(_a.copy(sw.pos).sub(old).divideScalar(Math.max(dt, 1e-3)), Math.min(1, dt * 5));
+  sw.melt = THREE.MathUtils.smoothstep(u, 0.3, 0.88);
+  if (u > 0.12) { sw.glide = 0.3; }
+}
+function updateScatter(dt) {
+  if (clock < scatterT0) return;
+  let busy = false;
+  for (const sw of swallows) {
+    if (!sw.spot) continue;
+    if (!sw.dive) { busy = true; if (clock > sw.diveAt) startDive(sw); continue; }
+    const d = sw.dive, u = (clock - d.t0) / d.T;
+    if (u >= 1 && !d.landed) { d.landed = clock; if (sw.spot.i >= 0) nextPage?.land(sw.spot.i); }
+    if (d.landed) { if (clock > d.landed + SETTLE) sw.root.visible = false; else busy = true; continue; }
+    busy = true;
+    _p.copy(sw.pos).project(camera);
+    const vy = (d.py - _p.y) / 2 / Math.max(dt, 1e-3); d.py = _p.y;
+    for (sw.shed += dt * (3 + 27 * THREE.MathUtils.smoothstep(u, 0.1, 0.5)); sw.shed > 1; sw.shed--) nextPage?.shed(_p.x / 2 + 0.5, 0.5 - _p.y / 2, sw.spot, sw.melt, vy);
+  }
+  if (!busy) {
+    if (nextPage) { phase = 'gone'; composer.dispose(); renderer.dispose(); renderer.forceContextLoss(); renderer.domElement.remove(); }
+    else { phase = 'done'; scatterT0 = Infinity; hint.textContent = '轻点再来一次'; hint.classList.remove('off'); }
+  }
+}
+
+function birth(sw, pos, vel) {
+  sw.root.visible = true;
+  sw.pos = pos.clone(); sw.vel = vel.clone();
+  sw.t0 = clock; sw.life = 0;
+  sw.size = (0.011 + Math.random() * 0.006) * BIRD;
+  camera.updateMatrixWorld();
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).setY(0).normalize();
+  const toCam = camera.position.clone().sub(pos).normalize();
+  sw.goal = new THREE.Vector3(0, 1, 0).addScaledVector(toCam, 0.35 + Math.random() * 0.3)
+    .addScaledVector(right, 0.08 + (Math.random() - 0.5) * 0.7).normalize();
+  sw.speed = 0.15 + Math.pow(Math.random(), 1.6) * 0.17;
+  sw.right = right.clone(); sw.turnAt = 0.8 + Math.random() * 2.5; sw.wobA = 0.1 + Math.random() * 0.45;
+  sw.phase = Math.random() * 6.28; sw.rate = 2.2 + Math.random() * 0.8;
+  sw.glide = 0; sw.glideAt = 0.6 + Math.random() * 1.2; sw.wob = Math.random() * 100; sw.roll = 0;
+  spark(pos);
+}
+
+const _w = new THREE.Vector3(), _u = new THREE.Vector3(), _a = new THREE.Vector3(), _b = new THREE.Vector3(), _look = new THREE.Vector3();
+function updateParticles(dt) {
+  if (!frags.visible) return;
+  let removed = false, lit = 0; const centroid = new THREE.Vector3();
+  const hw = PW / 2;
+  for (const p of P) {
+    if (p.released || clock < p.start) continue;
+    p.released = true; p.g.gone = true; removed = true;
+    inkCtx.clearRect(p.g.x - PITCH_PX * 0.52, p.g.y - LINE_PX * 0.78, PITCH_PX * 1.04, LINE_PX);
+    const pts = shapePts.get(p.g.ch) || [[0, 0]];
+    for (let k = 0; k < K; k++) {
+      const f = F[p.i * K + k], q = pts[Math.floor(Math.random() * pts.length)];
+      f.state = 1; f.life = -Math.random() * 0.25;
+      f.s = p.g.x / PXM - hw + q[0];
+      f.t = p.g.y / PXM + q[1];
+      f.drift = (f.s / hw) * 0.8 + (Math.random() - 0.5) * 0.9;
+      f.ci = Math.floor(Math.random() * 3); f.flick = 0;
+      setChar(f, RAMP[f.ci]);
+    }
+  }
+  for (const f of F) {
+    if (f.state === 0) { aState.setY(f.i, 0); continue; }
+    f.life += dt;
+    f.prev.copy(f.pos);
+    // the specks thin out through the ramp, flickering a step back now and then
+    f.flick -= dt;
+    if (f.flick < 0 && f.state < 3) {
+      f.flick = 0.06 + Math.random() * 0.1;
+      const target = Math.min(7, Math.floor(Math.max(0, f.life) * 2.2) + (f.k % 3));
+      f.ci = Math.max(0, Math.min(RAMP.length - 1, target - (Math.random() < 0.3 ? 1 : 0)));
+      setChar(f, RAMP[f.ci]);
+    }
+    if (f.state === 1) {
+      const e = Math.max(0, f.life);
+      f.lift = Math.min(1, e / 0.4) * 0.003 * (0.5 + f.rnd);
+      const sp = e * (0.02 + e * 0.09);
+      f.t -= sp * dt;
+      f.s += f.drift * sp * 0.6 * dt + Math.sin(e * 6 + f.rnd * 9) * 0.005 * dt * Math.min(1, e);
+      const h = topY - f.t;
+      sheetPoint(f.s, h, _w);
+      sheetUp(h, _u);
+      _w.addScaledVector(_a.set(1, 0, 0).cross(_u), f.lift);
+      carriage.localToWorld(_w);
+      f.pos.copy(_w);
+      aUp.setXYZ(f.i, _u.x, _u.y, _u.z);
+      f.glow = THREE.MathUtils.smoothstep(e, 0.5, 1.8) * 0.8;
+      f.alpha = 1; f.size = FRAG_SIZE;
+      if (f.life <= dt) f.prev.copy(f.pos);
+      if (Math.max(Math.abs(f.s) - hw, -f.t) > 0) {
+        f.state = 2; f.air = 0;
+        f.vel.copy(f.pos).sub(f.prev).divideScalar(Math.max(dt, 1e-3));
+        const sw = f.p.swallow;
+        if (sw && !sw.root.visible) birth(sw, f.pos, f.vel.clone().multiplyScalar(0.6));
+      }
+    } else {
+      f.air += dt;
+      const sw = f.p.swallow;
+      if (sw) {
+        // gather into the bird that is being born
+        _a.copy(sw.pos).sub(f.pos);
+        f.vel.lerp(_a.multiplyScalar(6), Math.min(1, dt * 6));
+        f.pos.addScaledVector(f.vel, dt);
+        f.alpha = Math.max(0, 1 - f.air / 0.35);
+        f.glow = 1;
+      } else {
+        f.vel.y += 0.02 * dt;
+        f.vel.x += Math.sin(clock * 2 + f.rnd * 30) * 0.02 * dt;
+        f.vel.multiplyScalar(Math.max(0, 1 - dt * 0.8));
+        f.pos.addScaledVector(f.vel, dt);
+        f.glow = Math.min(1, 0.75 + f.air * 0.6);
+        const life = 0.9 + f.rnd * 1.1;
+        f.alpha = Math.max(0, 1 - f.air / life);
+        f.size = FRAG_SIZE * (1 - 0.5 * f.air / life);
+        if (f.air > 0.5 && f.state === 2) { f.ci = 5 + (f.k % 2); setChar(f, RAMP[f.ci]); f.state = 3; }
+      }
+      if (f.alpha <= 0) { f.state = 0; }
+      if (f.alpha > 0.2) { lit += f.alpha * 0.2; centroid.addScaledVector(f.pos, f.alpha * 0.2); }
+    }
+    aState.setXYZW(f.i, f.state >= 2 ? 1 : f.glow, f.alpha, f.size, 0);
+    aPos.setXYZ(f.i, f.pos.x, f.pos.y, f.pos.z);
+  }
+  let nB = 0;
+  for (const sw of swallows) {
+    if (!sw.root.visible) continue;
+    sw.life += dt;
+    const grow = THREE.MathUtils.smoothstep(sw.life, 0, 0.45);
+    // ease from the speck's drift into its own flight, curling toward its goal
+    _a.copy(sw.goal);
+    sw.turnAt -= dt;
+    if (sw.turnAt < 0) {
+      // now and then a bird changes its mind
+      sw.turnAt = 1 + Math.random() * 3;
+      sw.goal.addScaledVector(sw.right, (Math.random() - 0.5) * 0.6).setY(Math.max(0.7, sw.goal.y + (Math.random() - 0.4) * 0.3)).normalize();
+      if (Math.random() < 0.25) sw.speed *= 0.7 + Math.random() * 0.6;
+    }
+    _a.addScaledVector(sw.right, Math.sin(clock * (0.5 + sw.wobA) + sw.wob) * sw.wobA); _a.z += Math.cos(clock * 0.45 + sw.wob) * sw.wobA * 0.5;
+    _a.normalize().multiplyScalar(sw.speed * (sw.glide > 0 ? 0.85 : 1.1));
+    if (!sw.dive) sw.vel.lerp(_a, Math.min(1, dt * (0.8 + 1.2 * grow)));
+    if (sw.dive) glideDown(sw, dt);
+    else sw.pos.addScaledVector(sw.vel, dt);
+    if (!sw.dive) sw.pos.y += Math.max(0, climbed) * 1.12 * Math.min(1, sw.life / 1.4);   // the flock keeps pace with the climbing view
+    sw.glideAt -= dt;
+    if (sw.glideAt < 0) { sw.glide = 0.5 + Math.random() * 0.9; sw.glideAt = 1.2 + Math.random() * 1.6; }
+    let s;
+    if (sw.glide > 0) { sw.glide -= dt; sw.phase += dt; s = 0.1 + 0.05 * Math.sin(sw.phase * 2); }
+    else { sw.phase += dt * sw.rate * Math.PI * 2; const w = Math.sin(sw.phase); s = w > 0 ? Math.pow(w, 0.85) : -Math.pow(-w, 1.25); }
+    const lag = sw.glide > 0 ? s : Math.sin(sw.phase - 0.7);
+    for (const w of sw.wings) { w.shoulder.rotation.z = (0.3 + 0.5 * s) * w.side; w.elbow.rotation.z = 0.38 * lag + (sw.glide > 0 ? -0.1 : 0); }
+    sw.root.position.copy(sw.pos);
+    sw.root.lookAt(_look.copy(sw.pos).add(sw.vel));
+    const turn = sw.dive ? 0 : _b.copy(sw.vel).normalize().cross(_a.normalize()).y;
+    sw.roll += (THREE.MathUtils.clamp(-turn * 3, -0.6, 0.6) - sw.roll) * Math.min(1, dt * 3);
+    sw.pose.rotation.set(s * 0.05, 0, sw.roll);
+    const fade = 1 - THREE.MathUtils.smoothstep(sw.life, 11, 13.5), melt = sw.melt || 0;
+    sw.root.scale.setScalar(sw.size * grow * (1 + 0.5 * THREE.MathUtils.smoothstep(sw.life, 0.3, 4)) * (0.4 + 0.6 * fade) * (1 - 0.9 * melt));
+    sw.pose.visible = melt < 0.98;
+    if (fade <= 0) sw.root.visible = false;
+    // farther from the typewriter, dimmer the lamp: twice as far, a quarter as bright
+    // newborn birds glow faintly, and a crowd shares its light, so the start is many birds rather than one blob
+    let crowd = 0;
+    for (const o of swallows) if (o !== sw && o.root.visible) crowd += Math.exp(-sw.pos.distanceToSquared(o.pos) / 0.008);
+    const sink = sw.dive?.landed ? 1 - THREE.MathUtils.smoothstep(clock, sw.dive.landed, sw.dive.landed + SETTLE) : 1;
+    const lamp = fade * sink * (1 + 1.1 * melt) * (0.15 + 0.85 * THREE.MathUtils.smoothstep(sw.life, 0.4, 3)) / (1 + 0.45 * crowd) / (1 + sw.pos.distanceToSquared(TW_C) / (LAMP_D0 * LAMP_D0));
+    if (fade > 0 && nB < MAXB) fogPass.uniforms.uSoft.value[nB] = 0.016 * melt;
+    if (fade > 0 && nB < MAXB) fogPass.uniforms.uB.value[nB++].set(sw.pos.x, sw.pos.y, sw.pos.z, lamp);
+    lit += lamp; centroid.addScaledVector(sw.pos, lamp);
+  }
+  fogPass.uniforms.uN.value = nB;
+  for (let k = 0; k < SPK; k++) {
+    const sp = spkList[k];
+    const a = sp ? Math.max(0, 1 - (clock - sp.t0) / 0.7) : 0;
+    spkA.setX(k, a * a);
+    if (sp) spkPos.setXYZ(k, sp.pos.x, sp.pos.y, sp.pos.z);
+  }
+  spkA.needsUpdate = spkPos.needsUpdate = true;
+  if (removed) paperDirty = true;
+  aPos.needsUpdate = aState.needsUpdate = aUV.needsUpdate = aUp.needsUpdate = true;
+  if (lit > 0) { centroid.divideScalar(lit); centroid.y = Math.max(centroid.y, 0.45); flockLight.position.lerp(centroid, 0.15); }
+  flockLight.intensity += (Math.min(lit, 24) * 0.02 - flockLight.intensity) * 0.08;
+}
+
+function updateLamps(dt) {
+  if (lampK === lampTo) return;
+  lampK += (lampTo - lampK) * Math.min(1, dt * 0.9);
+  if (Math.abs(lampK - lampTo) < 0.002) lampK = lampTo;
+  setLamps();
+}
+
+function reset() {
+  for (const g of glyphs) { g.typed = false; g.gone = false; }
+  for (const p of P) p.released = false;
+  for (const f of F) { f.state = 0; aState.setXYZW(f.i, 0, 0, FRAG_SIZE, 0); }
+  for (const sw of swallows) { sw.root.visible = false; sw.melt = 0; sw.dive = sw.spot = null; }
+  riseT0 = Infinity;
+  spkList.length = 0;
+  aState.needsUpdate = true;
+  frags.visible = false;
+  redrawInk();
+  topY = TOP_M + 0.0012; topDur = 0; rebuildPaper();
+  carriageX = 0; carDur = 0;
+  flockLight.intensity = 0; fogPass.uniforms.uN.value = 0;
+  lampK = lampTo = 0.45; setLamps();
+}
+
+// ---------- input ----------
+const hint = document.getElementById('hint');
+let eager = false, handed = false;
+__flip.soon = () => { eager = true; if (phase === 'idle') onTap(); return phase !== 'done'; };
+__flip.ahead = () => scatterT0 < Infinity && !handed && (handed = true);
+function onTap() {
+  audioInit();
+  if (phase === 'idle') { hint.classList.add('off'); typeAll(); }
+  else if (phase === 'done') { hint.classList.add('off'); reset(); phase = 'idle'; setTimeout(() => { if (phase === 'idle') typeAll(); }, 500); }
+}
+renderer.domElement.addEventListener('pointerdown', onTap);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+});
+
+function syncFog() {
+  camera.updateMatrixWorld();
+  const u = fogPass.uniforms;
+  u.uInvProj.value.copy(camera.projectionMatrixInverse); u.uCamWorld.value.copy(camera.matrixWorld);
+  u.uCamPos.value.setFromMatrixPosition(camera.matrixWorld); u.uTime.value = clock;
+  u.uFar.value = u.uCamPos.value.length() + 2.5;
+  if (FOG_Q.has('gain')) u.uGain.value = +FOG_Q.get('gain');
+  if (FOG_Q.has('reach')) u.uReach.value = +FOG_Q.get('reach');
+}
+const FOG_Q = new URLSearchParams(location.search);
+
+// ---------- main loop ----------
+let last = performance.now();
+function frame(now) {
+  const real = (now - last) / 1000, dt = Math.min(0.05, real) * __flip.rush(); last = now;
+  if (clock > 2 && __flip.pace(real) === 'coarser') { renderer.setPixelRatio(sharp()); composer.setPixelRatio(sharp()); spkMat.uniforms.px.value = sharp() * innerHeight / 860; }
+  clock += dt * speed;
+  tickWaiters();
+  updateMech(dt * speed);
+  updateKeys();
+  updateCamera();
+  updateParticles(dt * speed);
+  updateScatter(dt * speed);
+  if (phase === 'gone') return;
+  updateLamps(dt * speed);
+  if (paperDirty) composePaper();
+  syncFog();
+  if (speed) composer.render();
+  requestAnimationFrame(frame);
+}
+
+(async () => {
+  await Promise.race([fontReady, new Promise(r => setTimeout(r, 2500))]);
+  await loadModel();
+  setupParticles();
+  rebuildPaper();
+  redrawInk();
+  camGo('fixed', 0.01);
+  phase = 'idle';
+  loadNext();
+  requestAnimationFrame(frame);
+  window.__tw = { scene, topLamp, get phase() { return phase; }, setSpeed: s => speed = s, start: () => onTap(), draw() { syncFog(); composer.render(); }, since: () => releaseT0 && clock - releaseT0, clock: () => clock,
+    async advance(sec) { const end = clock + sec; while (clock < end) { clock += 0.02; tickWaiters(); updateMech(0.02); updateKeys(); updateCamera(); updateParticles(0.02); updateScatter(0.02); updateLamps(0.02); for (let i = 0; i < 60; i++) await null; } if (paperDirty) composePaper(); } };
+  if (AUTO || eager) { if (__flip.inside) audioInit(); hint.classList.add('off'); typeAll(); }
+})();
+</script>
+</body>
+</html>

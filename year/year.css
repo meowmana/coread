@@ -1,0 +1,24 @@
+@import url(fonts/regular.css);
+@font-face { font-family: YearHand; src: url(fonts/year-hand.woff2) format("woff2"); font-display: block; }
+@font-face { font-family: YearNum; src: url(fonts/year-num.woff2) format("woff2"); font-display: block; }
+:root { --u: min(100vw / 400, 100vh / 860, 1.15px); }
+@supports (height: 100dvh) { :root { --u: min(100vw / 400, 100dvh / 860, 1.15px); } }
+#copy { position: fixed; left: calc(38 * var(--u)); top: calc(44 * var(--u) + env(safe-area-inset-top)); width: max-content; color: var(--ink); pointer-events: none; white-space: nowrap; font: 400 calc(13 * var(--u))/1 YearSong, "Noto Serif SC", "Source Han Serif SC", "Songti SC", STSong, serif; letter-spacing: .1em; }
+#copy.mid { left: 0; right: 0; margin: 0 auto; text-align: center; }
+#copy.low > #turn { position: fixed; left: 0; right: 0; bottom: calc(26 * var(--u) + env(safe-area-inset-bottom)); }
+#copy > * { opacity: 0; transition: opacity 2.4s ease; }
+#copy.on > * { opacity: 1; }
+#copy.on > :nth-child(2) { transition-delay: .5s; }
+#copy.on > :nth-child(3) { transition-delay: 1.1s; }
+#copy.on > :nth-child(4) { transition-delay: 1.7s; }
+#copy .season, #copy .n b { background: url(year-grain.webp) 0 0/200px, linear-gradient(var(--c), var(--c)); -webkit-background-clip: text; background-clip: text; color: transparent; font-weight: 400; }
+#copy .season { --c: var(--name); display: inline-block; font: 400 calc(60 * var(--u))/1.5 YearHand, cursive; letter-spacing: 0; padding: 0 .12em; margin: 0 -.12em; }
+#copy .n b { --c: var(--num); font: 400 calc(96 * var(--u))/1.2 YearNum, serif; font-feature-settings: 'lnum'; letter-spacing: -.02em; padding: 0 .12em 0 .06em; }
+#copy p { margin: 0; }
+#copy .lead { font-size: calc(15 * var(--u)); margin-top: calc(14 * var(--u)); }
+#copy .n { font-size: calc(15 * var(--u)); height: calc(121 * var(--u)); line-height: calc(115 * var(--u)); }
+#copy .n span { margin-left: calc(6 * var(--u)); }
+#copy .sub { line-height: calc(25 * var(--u)); }
+#copy i { font: 400 1.42em/0 YearNum, serif; font-feature-settings: 'lnum'; letter-spacing: 0; margin: 0 .1em; }
+#copy > #turn { font-size: calc(12 * var(--u)); line-height: 1; letter-spacing: .14em; opacity: 0; margin-top: calc(24 * var(--u)); transition: opacity 1.6s ease; transition-delay: 0s; }
+#copy.on > #turn.on { opacity: .85; }

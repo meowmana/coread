@@ -49,7 +49,7 @@ const onHighlight = NOTIFY_CMD ? highlightNotices(getDb, notifyComment) : undefi
 const MIME = {
   '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css',
   '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.jpg': 'image/jpeg',
-  '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2',
+  '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.webp': 'image/webp', '.mp3': 'audio/mpeg', '.glb': 'model/gltf-binary',
 };
 
 const server = http.createServer(async (req, res) => {
@@ -57,10 +57,10 @@ const server = http.createServer(async (req, res) => {
   if (handled) return;
 
   // Serve static files from public/
-  const publicDir = path.join(__dirname, 'public');
   let urlPath;
   try { urlPath = decodeURIComponent(req.url.split('?')[0]); } catch { res.writeHead(400); res.end('Bad request'); return; }
-  let filePath = path.join(publicDir, urlPath === '/' ? 'index.html' : urlPath);
+  const publicDir = path.join(__dirname, urlPath.startsWith('/year/') ? 'year' : 'public');
+  let filePath = path.join(publicDir, urlPath === '/' ? 'index.html' : urlPath.replace(/^\/year\//, '/'));
   if (!filePath.startsWith(publicDir + path.sep)) { res.writeHead(404); res.end('Not found'); return; }
   if (!fs.existsSync(filePath) && !path.extname(filePath)) {
     filePath = path.join(__dirname, 'public', 'index.html');
@@ -70,6 +70,16 @@ const server = http.createServer(async (req, res) => {
     const ext = path.extname(filePath).toLowerCase();
     const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream' };
     if (ext === '.html') headers['Cache-Control'] = 'no-cache';
+    headers['Accept-Ranges'] = 'bytes';
+    const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+    if (range && Number(range[1]) < data.length) {
+      const from = Number(range[1]), to = Math.min(range[2] ? Number(range[2]) : Infinity, data.length - 1);
+      if (to >= from) {
+        res.writeHead(206, { ...headers, 'Content-Range': `bytes ${from}-${to}/${data.length}` });
+        res.end(data.subarray(from, to + 1));
+        return;
+      }
+    }
     res.writeHead(200, headers);
     res.end(data);
   } catch {

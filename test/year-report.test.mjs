@@ -39,7 +39,9 @@ const dataOf = r => r.path.replace(/index\.html\?r=(\w+)$/, 'r/$1/data.js');
 test('the human is told apart by name before anything is counted', async t => {
   library(t, '小明');
   assert.match(handleTool('year_report', {}).ask, /小明、小克、小机/);
-  assert.ok(handleTool('year_report', { human: '小明' }).whisper);
+  const { whisper } = handleTool('year_report', { human: '小明' });
+  assert.match(whisper, /50 到 150 字/);
+  assert.match(whisper, /最近在看《甲书》，今年一共翻开过 3 本/);
   const { window } = await open(dataOf(handleTool('year_report', { ready: true })));
   assert.deepEqual(window.SLIPS.map(s => s.to), ['小机', '小克']);
   assert.equal(window.YEAR.copy.spring.n, 3);

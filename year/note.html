@@ -379,10 +379,11 @@ async function run() {
   sfx.ding(); await wait(.5); sfx.ret(.35); carriageTo(CW / 2, .5); await wait(.5); sfx.feed(.9, 10); feedTo(TOP_M + rows.length * LINE_H + .022, 1.1); await wait(1.3); window.__note.done = true; ask();
 }
 // ---------- one more sheet, for the machine that read along ----------
-const slips = window.__slips || []; let asked = null, busy = false;
+const slips = window.__slips || [], letter = __sliplet(NOTE, mine?.from || /(?:——|—|--)\s*(.+)\s*$/.exec(NOTE.trim())?.[1]); let asked = null, busy = false;
 async function ask() {
-  if (!slips.length && all.length < 2) return; for (const s of slips) await s.ready(); asked = document.createElement('div'); asked.id = 'slipask';
+  for (const s of [letter, ...slips]) await s.ready(); asked = document.createElement('div'); asked.id = 'slipask';
   let who = slips[0]; const btn = (t, c, f) => { const b = document.createElement('button'); b.textContent = t; b.className = c; b.onclick = f; asked.append(b); return b; }, go = () => { audioInit(); give(undefined, who); };
+  btn('收好这封信', '', () => { if (document.getElementById('slipread')) return; asked.classList.remove('on'); letter.open(() => asked.classList.add('on')); });
   if (!slips.length); else if (slips.length < 2) btn('给' + who.to + '也打一张', '', go);
   else { btn('给', 'say', go); const m = btn('', 'slipname', () => __slipchoose(m, slips.map(s => s.to), who.to, t => { who = slips.find(s => s.to === t); name(); })), name = () => { m.textContent = who.to; m.append(document.createElement('i')); }; name(); btn('也打一张', 'say', go); }
   if (all.length > 1) { const n = (turnOf + 1) % all.length; btn(all[n].from + '也写了一封', '', () => { try { sessionStorage.yearLetter = n; } catch { } __flip.root.go(5); }); }

@@ -90,3 +90,15 @@ test('nobody is shown a big zero for books they have not finished', async t => {
   assert.doesNotMatch(spring.sub, /读完/);
   assert.notEqual(winter.n, 0);
 });
+
+test('hours are read off the clock of whoever opens the report, not the server', async t => {
+  library(t, 'human');
+  handleTool('year_report', { human: 'human' });
+  getDb().prepare("INSERT INTO book_comments (id, from_who, content, created_at, book_id, paragraph_idx) VALUES (9, '小克', '跨年那句', ?, 1, 8)").run(`${year}-01-01 03:00:00`);
+  const url = dataOf(handleTool('year_report', { ready: true })), at = async tz => (await open(`${url}?1&tz=${encodeURIComponent(tz)}`)).window.SLIPS.find(s => s.to === '小机').first.at;
+  assert.equal(await at('Asia/Shanghai'), '06.02 10:00');
+  assert.equal(await at('America/Chicago'), '06.01 21:00');
+  assert.match(await at('Not/AZone'), /^06\.0[12] \d\d:00$/);
+  const mine = async tz => (await open(`${url}?1&tz=${encodeURIComponent(tz)}`)).window.SLIPS.find(s => s.to === '小克').sum[1];
+  assert.deepEqual([await mine('Asia/Shanghai'), await mine('America/Chicago')], [2, 1]);
+});

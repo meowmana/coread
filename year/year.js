@@ -2,7 +2,7 @@
 (() => {
   let id = null; for (let w = window; ; w = w.parent) { try { id = new URLSearchParams(w.location.search).get('r'); } catch { break; } if (id || w === w.parent) break; }
   if (!/^[a-z0-9]{12,40}$/.test(id || '')) return;
-  const base = 'r/' + id + '/', v = Date.now();
+  const base = 'r/' + id + '/', v = Date.now() + '&tz=' + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone || '');
   document.write(`<script src="${base}data.js?${v}"><\/script>`);
 })();
 window.yearFill = page => {

@@ -32,7 +32,7 @@
     later(() => {
       if (mine !== ticket) return; sleep(); document.documentElement.classList.add('flipped'); stage?.remove(); window.__bgm?.to(1, 1);
       const q = new URLSearchParams(); if (!i) q.set('auto', ''); for (const k of ['letter', 'dpr']) if (Q.has(k)) q.set(k, Q.get(k));
-      stage = document.createElement('iframe'); stage.id = 'flipstage'; stage.className = 'on'; stage.allow = 'autoplay'; stage.src = PAGES[i] + DEV + '.html' + (q.size ? '?' + q : ''); document.body.append(stage);
+      stage = document.createElement('iframe'); stage.id = 'flipstage'; stage.className = 'on'; stage.allow = 'autoplay; web-share; clipboard-write'; stage.src = PAGES[i] + DEV + '.html' + (q.size ? '?' + q : ''); document.body.append(stage);
       const t0 = Date.now(), look = () => { if (mine !== ticket) return; let p = null; try { p = stage.contentWindow[KEY[i]]; } catch { } if (p && p.ready !== false || Date.now() - t0 > 12000) later(() => mine === ticket && veil.classList.remove('on'), 60); else later(look, 40); }; look();
     }, wait);
   }

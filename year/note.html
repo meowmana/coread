@@ -381,7 +381,7 @@ async function run() {
 // ---------- one more sheet, for the machine that read along ----------
 const slips = window.__slips || [], letter = __sliplet(NOTE, mine?.from || /(?:——|—|--)\s*(.+)\s*$/.exec(NOTE.trim())?.[1]); let asked = null, busy = false;
 async function ask() {
-  for (const s of [letter, ...slips]) await s.ready(); asked = document.createElement('div'); asked.id = 'slipask';
+  await Promise.all([letter, ...slips].map(s => s.ready())); asked = document.createElement('div'); asked.id = 'slipask';
   let who = slips[0]; const btn = (t, c, f) => { const b = document.createElement('button'); b.textContent = t; b.className = c; b.onclick = f; asked.append(b); return b; }, go = () => { audioInit(); give(undefined, who); };
   btn('收好这封信', '', () => { if (document.getElementById('slipread')) return; asked.classList.remove('on'); letter.open(() => asked.classList.add('on')); });
   if (!slips.length); else if (slips.length < 2) btn('给' + who.to + '也打一张', '', go);
@@ -393,7 +393,7 @@ async function give(still, s = slips[0]) {
   if (!asked || busy) return; busy = true; asked.classList.remove('on');
   if (paper.visible) { carriageTo(CW / 2, .3); sfx.feed(.5, 14); feedTo(PH + .30, .62); await wait(.75); paper.visible = false; } await wait(.35);
   const caps = [...keyMap.values()], half = PW * .40, at = x => { _p.set(x, TYPE.y, TYPE.z).project(camera); return [(_p.x + 1) / 2 * W, (1 - _p.y) / 2 * H]; };
-  await s.print({ still, more: slips.filter(o => o !== s).map(o => [o.to, () => { audioInit(); give(undefined, o); }]), mouth() { const [a, y] = at(-half), [c] = at(half); return { x: (a + c) / 2, y, w: c - a }; }, tear() { sfx.rush(.12); sfx.ding(); },
+  await s.print({ still, back: () => asked.classList.add('on'), more: slips.filter(o => o !== s).map(o => [o.to, () => { audioInit(); give(undefined, o); }]), mouth() { const [a, y] = at(-half), [c] = at(half); return { x: (a + c) / 2, y, w: c - a }; }, tear() { sfx.rush(.12); sfx.ding(); },
     tick(i) { press(caps[i * 7 % caps.length]); if (i < 9 || i % 2) sfx.key(.45 + Math.random() * .25); if (i % 3 === 0) sfx.feed(.05, 1); platen.rotateOnWorldAxis(_p.set(1, 0, 0), -.32); } }); busy = false;
 }
 function step(dt) {

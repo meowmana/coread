@@ -425,7 +425,7 @@ function live(dt) {
   carve(run, dt); const hurry = 1 + 1.1 * rush, beat = hurry > 1.4 ? 2 : 1; for (let i = 0; i < beat; i++) fly(dt * hurry / beat, rate * (1 + .9 * rush));
 }
 // ---------- a finger pulls the page up: the heap runs out below and becomes the typewriter ----------
-const next = document.createElement('iframe'); next.id = 'next'; next.style.transition = 'none'; let note = null, leaking = false, over = false, dusk = 0;
+const next = document.createElement('iframe'); next.id = 'next'; next.allow = 'autoplay; web-share; clipboard-write'; next.style.transition = 'none'; let note = null, leaking = false, over = false, dusk = 0;
 const more = document.createElement('div'); more.id = 'more'; more.textContent = '↑ 往上翻，雪要漏了'; document.body.append(next, more);
 // the typewriter page wakes only once it is dark, so its loading never stutters the birds
 function call() { if (!next.src) next.src = (__flip.pick('next') || __flip.page('note')) + '?join' + (Q.has('still') ? '&still' : ''); }

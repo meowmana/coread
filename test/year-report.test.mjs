@@ -102,3 +102,15 @@ test('hours are read off the clock of whoever opens the report, not the server',
   const mine = async tz => (await open(`${url}?1&tz=${encodeURIComponent(tz)}`)).window.SLIPS.find(s => s.to === '小克').sum[1];
   assert.deepEqual([await mine('Asia/Shanghai'), await mine('America/Chicago')], [2, 1]);
 });
+
+test('one letter per machine however it spells its name, and a comment without a readable date is left out', async t => {
+  library(t, 'human');
+  handleTool('year_report', { human: 'human' });
+  getDb().prepare("INSERT INTO book_comments (id, from_who, content, created_at, book_id, paragraph_idx) VALUES (9, '小克', '哪天写的不知道', '坏日期', 1, 8)").run();
+  handleTool('seal_letter', { content: '头一封', from_who: 'ai' });
+  handleTool('seal_letter', { content: '改过的', from_who: 'AI' });
+  const { window } = await open(dataOf(handleTool('year_report', { ready: true })));
+  assert.deepEqual(window.YEARNOTES.map(n => n.from), ['AI']);
+  assert.match(window.YEARNOTES[0].text, /改过的/);
+  assert.equal(window.SLIPS.find(s => s.to === '小克').sum[1], 1);
+});
